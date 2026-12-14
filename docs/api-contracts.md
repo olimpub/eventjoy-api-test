@@ -6,6 +6,7 @@
 2. `SQL\Migrations\009_Op_QuestionStats.sql` — adds parallel statistics columns (`SubmittedTotal`, `CorrectTotal`, `ReactHeart`, `ReactLaugh`, `ReactFire`, `ReactSad`, `ReactPoop`, `FastestElapsedSec`, `FastestNickname`, `FastestTeamName`) to both `[OP].[tblQuestion]` (ALL-TIME) and `[OP].[tblEventQuestion]` (EVENT/NOW, plus `SyncFlg BIT NOT NULL DEFAULT 0`), and creates `[OP].[tblQuestionReactionLog]`.
 3. `SQL\Procedures\OP.spChangeGame.sql` — deploys updated `[OP].[spChangeGame]`.
 4. `SQL\Procedures\OP.spGetEventData.sql` — deploys updated `[OP].[spGetEventData]` (adds `OpLive` interlude columns).
+5. `SQL\Migrations\010_Op_SeedAllTimeStats.sql` (revert: `SQL\Migrations\010_Op_SeedAllTimeStats_restore.sql`) — optional idempotent **data-seed migration** (no REST / SignalR contract change): backs up `[OP].[tblQuestion]` ALL-TIME stats (`qt.Code <> 'no_options'` only) into `[OP].[tblQuestionStatsSeedBackup]` and seeds deterministic ~30-quiz ALL-TIME aggregates.
 
 ---
 
