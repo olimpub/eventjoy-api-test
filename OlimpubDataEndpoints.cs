@@ -868,6 +868,16 @@ namespace EventJoy.Api
                                                   {
                                                       row["Assets"] = new List<object>();
                                                   }
+
+                                                  if (row.TryGetValue("ManifestKey", out var manifestKeyVal) && manifestKeyVal != null)
+                                                  {
+                                                      string trimmedKey = manifestKeyVal.ToString()?.Trim() ?? string.Empty;
+                                                      row["ManifestKey"] = string.IsNullOrEmpty(trimmedKey) ? null : trimmedKey;
+                                                  }
+                                                  else
+                                                  {
+                                                      row["ManifestKey"] = null;
+                                                  }
                                               }
                                           }
                                           responseDict[datasetName] = datasetRows;
@@ -887,6 +897,49 @@ namespace EventJoy.Api
                 _logger.LogError(ex, "GetOlimpubMasterData error");
                 return req.CreateResponse(System.Net.HttpStatusCode.InternalServerError);
             }
+        }
+
+        [Function("GetOlimpubMascotsConfig")]
+        public async Task<HttpResponseData> GetMascotsConfig([HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "op/mascots/config")] HttpRequestData req)
+        {
+            int? userId = JwtValidator.ValidateTokenAndGetUserId(req, _jwtSecret);
+            if (userId == null)
+            {
+                var unauthRes = req.CreateResponse(System.Net.HttpStatusCode.Unauthorized);
+                await unauthRes.WriteAsJsonAsync(new { ReturnValue = -1, ReturnDescription = "Érvénytelen vagy lejárt bejelentkezési token!" });
+                return unauthRes;
+            }
+
+            string rawBaseUrl = Environment.GetEnvironmentVariable("MascotCdnBaseUrl") ?? string.Empty;
+            string baseUrl = rawBaseUrl.Trim().TrimEnd('/');
+
+            string rawDefaultId = (Environment.GetEnvironmentVariable("MascotDefaultId") ?? string.Empty).Trim();
+            string defaultManifestKey = string.IsNullOrEmpty(rawDefaultId) ? "01_Zodrobi" : rawDefaultId;
+
+            // Ha a MascotCdnBaseUrl nincs beállítva, 503 ServiceUnavailable + a repó közös
+            // { ReturnValue = -1, ReturnDescription } hiba-borítékával válaszolunk (hasonlóan a többi
+            // külső szolgáltatás konfiguráció-ellenőrzéséhez a repóban), így a hiányzó app setting
+            // nem rejtőzik el 200 OK mögé, a FE pedig rendezetten vissza tud esni a statikus OP kabala képekre.
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                _logger.LogWarning("GetOlimpubMascotsConfig: MascotCdnBaseUrl app setting is missing or empty.");
+                var unavailableRes = req.CreateResponse(System.Net.HttpStatusCode.ServiceUnavailable);
+                await unavailableRes.WriteAsJsonAsync(new
+                {
+                    ReturnValue = -1,
+                    ReturnDescription = "A kabala CDN nincs konfigurálva (MascotCdnBaseUrl hiányzik)."
+                });
+                return unavailableRes;
+            }
+
+            var res = req.CreateResponse(System.Net.HttpStatusCode.OK);
+            await res.WriteAsJsonAsync(new
+            {
+                baseUrl,
+                manifestUrl = $"{baseUrl}/manifest.json",
+                defaultManifestKey
+            });
+            return res;
         }
 
         private static long ResolveQuestionId(Dictionary<string, object?> row)
