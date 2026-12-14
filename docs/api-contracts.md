@@ -33,7 +33,7 @@
   "ReturnDescription": "Sikeres művelet"
 }
 ```
-> When `Op.ShowInterlude` is called for an excluded question (`tblQuestionType.Code = 'no_options'`, extra-game round `tblRoundType.Code != 'main_quiz'`, or `Payload.Kind = 'extra'` / `ExtraQuestionID`), it returns HTTP 200 `{ "ReturnValue": 1, "ReturnDescription": "Interlude kihagyva (opció nélküli vagy extra játék kérdés)." }` as a clean no-op without changing `Screen`, `DisplayCast`, or `StateVersion`, and without emitting a SignalR ping.
+> When `Op.ShowInterlude` is called for an excluded `no_options` question (`tblQuestionType.Code = 'no_options'`, in either a `main_quiz` or extra-game round), it returns HTTP 200 `{ "ReturnValue": 1, "ReturnDescription": "Interlude kihagyva (opció nélküli kérdés)." }` (or `"Interlude kihagyva (opció nélküli vagy extra játék kérdés)."` on the normal branch) as a clean no-op without changing `Screen`, `DisplayCast`, or `StateVersion`, and without emitting a SignalR ping. Extra-game questions (`tblRoundType.Code != 'main_quiz'`) are supported.
 
 #### Error Response Envelope (HTTP 400 / 401)
 ```json
@@ -53,16 +53,18 @@ Displays the question recap interlude screen (`Screen: "interlude"`, `Face: "int
 3. **5 Emojis**: `Now.Reactions` (`Heart`, `Laugh`, `Fire`, `Sad`, `Poop`) vs `AllTime.Reactions` (`Heart`, `Laugh`, `Fire`, `Sad`, `Poop`) — every `Op.React` counts
 4. **Next question type**: `NextTypeLabel` / `Next` (unchanged)
 
-- **Scope / Exclusions:** Normal quiz `OP.tblEventQuestion` rows only (`tblQuestionType.Code != 'no_options'` AND `tblRoundType.Code = 'main_quiz'`). Excludes `no_options` and extra-game questions (`tblExtraQuestion` / non-`main_quiz` rounds).
-- **ALL-TIME Calculation:** Reads persisted ALL-TIME aggregates from `OP.tblQuestion` (`QuestionID`) and EVENT/NOW aggregates from `OP.tblEventQuestion` (`EventQuestionID`). When `tblEventQuestion.SyncFlg = 0` (round not yet closed), `AllTime` combines `tblQuestion + tblEventQuestion` in-flight (with `MIN` fastest logic) without mutating `tblQuestion`. When `SyncFlg = 1` (after `Op.CloseRound`), `AllTime` reads `tblQuestion` directly without double-counting.
+- **Scope / Exclusions:** Supports both normal quiz (`tblRoundType.Code = 'main_quiz'`) and extra-game (`tblRoundType.Code != 'main_quiz'`, e.g. Párbaj EG1/`duel_speed`, Mozaik EG2, Karaoke EG3) `OP.tblEventQuestion` rows (requested via `Payload.Kind = "extra"` / `Payload.ExtraQuestionID`, or by passing an extra question's `EventQuestionID`). Still excludes `no_options` (`tblQuestionType.Code = 'no_options'`) in both normal and extra rounds (clean HTTP 200 no-op).
+- **NOW & ALL-TIME Calculation:** Reads persisted ALL-TIME aggregates from `OP.tblQuestion` (`QuestionID`) and EVENT/NOW aggregates from `OP.tblEventQuestion` (`EventQuestionID`). On the extra-game path, if `OP.tblEventQuestion` NOW counters are `0` (or fastest is missing), NOW stats are computed live from latest active `OP.tblAnswer` rows and `OP.tblQuestionReactionLog` (falling back to `OP.tblQuestionReaction` / `OP.tblEventQuestionRecap` if present). When `tblEventQuestion.SyncFlg = 0` (round not yet closed), `AllTime` combines `tblQuestion + tblEventQuestion` in-flight (with `MIN` fastest logic) without mutating `tblQuestion`. When `SyncFlg = 1` (after `Op.CloseRound`), `AllTime` reads `tblQuestion` directly without double-counting. On the extra-game path, `FastestRecordBroken` (`BIT` / `boolean`) is `true` when `Now.FastestElapsedSec` is non-null and (`tblQuestion.FastestElapsedSec` is `NULL` or `Now.FastestElapsedSec < tblQuestion.FastestElapsedSec`), compared against `OP.tblQuestion.FastestElapsedSec` for both `SyncFlg = 0` and `SyncFlg = 1`.
 - **Permissions:** QuizMaster (`RoleID = 7` or `RoleTypeID = 2`) or Organizer (`RoleTypeID = 1`)
 - **State Persistence:**
   - `OP.tblEventSettings`: `Screen = 'interlude'`, `ScreenJson = @InterludeJson`, `StateVersion = StateVersion + 1`, `UpdatedAtUtc = @Now`
   - `OP.DisplayCast`: upsert `Face = 'interlude'`, `PayloadJson = @InterludeJson`, `StateVersion = @NextStateVersion`, `UpdatedAtUtc = @Now`
   - `OP.tblEventQuestionRecap`: refreshes `ReactionSummaryJson` from the 5 canonical NOW reaction totals
-- **Action Filter / Normalizer:** Included in `OlimpubDisplayPayloadNormalizer.CanonicalDisplayActions` (`Op.ShowInterlude`); `OlimpubDisplayPayloadNormalizer` passes through and canonicalizes `CorrectAnswerText`, `ShowCorrect`, `Now`, `AllTime`, nested `Fastest`, nested `Reactions`, `Next`, `RoundID`, and `EventQuestionID`. `Op.CastDisplay` also allows `Face = 'interlude'`.
+- **Action Filter / Normalizer:** Included in `OlimpubDisplayPayloadNormalizer.CanonicalDisplayActions` (`Op.ShowInterlude`); `OlimpubDisplayPayloadNormalizer` passes through and canonicalizes `Kind`, `ExtraQuestionID` (at root and in `Next`), `FastestRecordBroken`, `CorrectAnswerText`, `ShowCorrect`, `Now`, `AllTime`, nested `Fastest`, nested `Reactions`, `Next`, `RoundID`, and `EventQuestionID`. `Op.CastDisplay` also allows `Face = 'interlude'`.
 
 ### REST Request (`POST /api/op/game/change`)
+
+#### Normal Quiz (`main_quiz`)
 ```json
 {
   "EventID": 123,
@@ -72,7 +74,23 @@ Displays the question recap interlude screen (`Screen: "interlude"`, `Face: "int
   }
 }
 ```
-> If `Payload.EventQuestionID` is omitted (aliases `EventQuestionId`, `QuestionID`, `QuestionId` also accepted), falls back to the latest `stopped` active `OP.tblEventQuestion` for the event.
+> If `Payload.EventQuestionID` is omitted (aliases `EventQuestionId`, `QuestionID`, `QuestionId` also accepted), falls back to the latest `stopped` active `OP.tblEventQuestion` for the event (unchanged normal behavior).
+
+#### Extra Game (`Payload.Kind = "extra"` — Párbaj EG1 / `duel_speed`, Mozaik EG2, Karaoke EG3)
+```json
+{
+  "EventID": 123,
+  "Action": "Op.ShowInterlude",
+  "Payload": {
+    "Kind": "extra",
+    "ExtraQuestionID": 789
+  }
+}
+```
+> - `Payload.Kind`: `"extra"` (optional when `ExtraQuestionID` / `ExtraQuestionId` is supplied or when the supplied `EventQuestionID` belongs to a non-`main_quiz` round; typical to pass `"extra"` explicitly).
+> - `Payload.ExtraQuestionID`: maps to `OP.tblEventQuestion.id` (aliases: `ExtraQuestionId`, `EventQuestionID`, `EventQuestionId`, `QuestionID`, `QuestionId`).
+> - If no ID is provided with `Payload.Kind = "extra"`, falls back to the most recently stopped active extra question for the event (`eq.ActiveFlg = 1 AND eq.StatusCode = 'stopped' AND tblRoundType.Code != 'main_quiz'`, `ORDER BY eq.StoppedAtUtc DESC, eq.id DESC`).
+> - `Op.StopExtraQuestion` does **not** switch to `"interlude"`; interlude is triggered explicitly via `Op.ShowInterlude`.
 
 ### Face `"interlude"` Schema (`ScreenJson` / `DisplayCast.Payload` / SignalR `Payload`)
 Also returned in `GET /api/op/event/{id}` under `OpLive.ScreenPayload` (when `OpLive.Screen === "interlude"`) and `DisplayCast.Payload` (when `DisplayCast.Face === "interlude"`).
@@ -193,6 +211,148 @@ Also returned in `GET /api/op/event/{id}` under `OpLive.ScreenPayload` (when `Op
 }
 ```
 
+#### Extra-Game Face `"interlude"` Schema (`Kind: "extra"`)
+Uses the exact same interlude schema as normal quiz, plus root `Kind`, `ExtraQuestionID`, `FastestRecordBroken`, and `Next.ExtraQuestionID`:
+
+```json
+{
+  "Screen": "interlude",
+  "Face": "interlude",
+  "Kind": "extra",
+  "ExtraQuestionID": 789,
+  "EventQuestionID": 789,
+  "QuestionID": 205,
+  "RoundID": 19,
+  "SortIndex": 2,
+  "QuestionNo": 2,
+  "RoundQuestionCount": 5,
+  "TopicName": "Párbaj",
+  "TypeCode": "single",
+  "TypeLabel": "Egyválasztós",
+  "CorrectAnswerText": "Budapest",
+  "ShowCorrect": true,
+  "AnsweredCount": 16,
+  "CorrectCount": 12,
+  "CorrectPct": 75.00,
+  "RosterCount": 28,
+  "FastestEventUserID": 901,
+  "FastestNickname": "Peti",
+  "FastestTeamName": "Kék Oroszlán",
+  "FastestElapsedMs": 1420,
+  "FastestElapsedSec": 1.420,
+  "FastestRecordBroken": true,
+  "Fastest": {
+    "EventUserID": 901,
+    "Nickname": "Peti",
+    "TeamName": "Kék Oroszlán",
+    "ElapsedMs": 1420,
+    "ElapsedSec": 1.420
+  },
+  "Now": {
+    "SubmittedTotal": 16,
+    "CorrectTotal": 12,
+    "CorrectPct": 75.00,
+    "FastestElapsedSec": 1.420,
+    "FastestNickname": "Peti",
+    "FastestTeamName": "Kék Oroszlán",
+    "Fastest": {
+      "ElapsedSec": 1.420,
+      "ElapsedMs": 1420,
+      "Nickname": "Peti",
+      "TeamName": "Kék Oroszlán"
+    },
+    "Reactions": {
+      "Heart": 4,
+      "Laugh": 2,
+      "Fire": 6,
+      "Sad": 0,
+      "Poop": 0
+    },
+    "ReactHeart": 4,
+    "ReactLaugh": 2,
+    "ReactFire": 6,
+    "ReactSad": 0,
+    "ReactPoop": 0
+  },
+  "AllTime": {
+    "SubmittedTotal": 96,
+    "CorrectTotal": 68,
+    "CorrectPct": 70.83,
+    "FastestElapsedSec": 1.420,
+    "FastestNickname": "Peti",
+    "FastestTeamName": "Kék Oroszlán",
+    "Fastest": {
+      "ElapsedSec": 1.420,
+      "ElapsedMs": 1420,
+      "Nickname": "Peti",
+      "TeamName": "Kék Oroszlán"
+    },
+    "Reactions": {
+      "Heart": 19,
+      "Laugh": 11,
+      "Fire": 29,
+      "Sad": 3,
+      "Poop": 1
+    },
+    "ReactHeart": 19,
+    "ReactLaugh": 11,
+    "ReactFire": 29,
+    "ReactSad": 3,
+    "ReactPoop": 1
+  },
+  "GlobalAnsweredTotal": 88,
+  "GlobalCorrectTotal": 63,
+  "GlobalCorrectPct": 71.59,
+  "Global": {
+    "AnsweredTotal": 88,
+    "CorrectTotal": 63,
+    "CorrectPct": 71.59
+  },
+  "NextEventQuestionID": 790,
+  "NextTypeCode": "single",
+  "NextTypeLabel": "Egyválasztós",
+  "Next": {
+    "EventQuestionID": 790,
+    "ExtraQuestionID": 790,
+    "No": 3,
+    "Total": 5,
+    "TypeCode": "single",
+    "TypeLabel": "Egyválasztós"
+  },
+  "Reactions": [
+    { "Glyph": "🔥", "Count": 6 },
+    { "Glyph": "❤️", "Count": 4 },
+    { "Glyph": "😂", "Count": 2 }
+  ],
+  "TopReaction": {
+    "Glyph": "🔥",
+    "Count": 6
+  },
+  "ComputedAtUtc": "2026-12-12T10:18:45.1230000+00:00",
+  "StateVersion": 48
+}
+```
+
+#### Field Reference (`Face: "interlude"`)
+| Field | Type | Notes |
+|---|---|---|
+| `Screen`, `Face` | `string` | Always `"interlude"`. |
+| `Kind` | `"extra"` *(extra path only)* | Present on extra-game interlude payloads (`"extra"`). Omitted on normal `main_quiz` payloads. |
+| `ExtraQuestionID` | `number` *(extra path only)* | Equals `EventQuestionID` (`OP.tblEventQuestion.id`) on extra-game interlude payloads. |
+| `EventQuestionID`, `QuestionID`, `RoundID` | `number` | Identifiers for the event question, base `OP.tblQuestion`, and `OP.tblRound`. |
+| `SortIndex`, `QuestionNo`, `RoundQuestionCount` | `number` | `QuestionNo = SortIndex`; `RoundQuestionCount` = count of active `OP.tblEventQuestion` rows in the round. |
+| `TopicName` | `string` | Topic name on `main_quiz`; round type / extra-game title (`tblRoundType.Name`, fallback topic name) on extra-game interludes. |
+| `TypeCode`, `TypeLabel` | `string` | Lowercase `tblQuestionType.Code` and display `tblQuestionType.Name`. |
+| `CorrectAnswerText`, `ShowCorrect` | `string \| null`, `boolean` | Formatted solution text from `OP.tblQuestionCorrectAnswer` / `OP.tblQuestionOption`; `ShowCorrect` is `true` iff non-empty. |
+| `AnsweredCount`, `CorrectCount`, `CorrectPct`, `RosterCount` | `number` | Flat NOW totals + event roster count. |
+| `FastestEventUserID`, `FastestNickname`, `FastestTeamName`, `FastestElapsedMs`, `FastestElapsedSec`, `Fastest` | `number \| string \| object \| null` | Fastest correct player in the current event (`null` if no correct answer). |
+| `FastestRecordBroken` | `boolean` *(extra path only)* | `BIT` — `true` iff `Now.FastestElapsedSec` is non-null and (`OP.tblQuestion.FastestElapsedSec` is `null` or `Now.FastestElapsedSec < OP.tblQuestion.FastestElapsedSec`), evaluated against `OP.tblQuestion` for both `SyncFlg = 0` and `SyncFlg = 1`. |
+| `Now`, `AllTime` | `object` | Paired NOW vs ALL-TIME stats (`SubmittedTotal`, `CorrectTotal`, `CorrectPct`, `FastestElapsedSec`, `FastestNickname`, `FastestTeamName`, `Fastest`, `Reactions`, `ReactHeart..ReactPoop`). |
+| `GlobalAnsweredTotal`, `GlobalCorrectTotal`, `GlobalCorrectPct`, `Global` | `number`, `object` | Cumulative event-wide recap stats across stopped non-`no_options` questions. |
+| `NextEventQuestionID`, `NextTypeCode`, `NextTypeLabel`, `Next` | `number \| string \| object \| null` | Next `pending`/`active` question in the same round (`null` if none). On extra-game interludes, `Next` includes both `EventQuestionID` and `ExtraQuestionID`. |
+| `Reactions`, `TopReaction` | `array`, `object \| null` | Canonical NOW emoji counts (`Count > 0`, sorted `Count DESC`) and top reaction (`null` when empty). |
+| `ComputedAtUtc`, `StateVersion` | `string`, `number` | ISO-8601 UTC timestamp and incremented `StateVersion`. |
+
 #### Nullable Field Notes
 - `CorrectAnswerText`: `string | null` — human-readable solution formatted per question type:
   - `single` / `multi`: comma-separated correct option values ordered by `SortIndex ASC` (e.g. `"Budapest"`, `"Párizs, Berlin, Róma"`)
@@ -210,8 +370,8 @@ Also returned in `GET /api/op/event/{id}` under `OpLive.ScreenPayload` (when `Op
 - `TopReaction`: first element of `Reactions`, or `null` when `Reactions` is empty.
 
 ### SignalR Broadcast (`EventName: "Op.ShowInterlude"`)
-- **Target Groups:** `event_{EventID}_gamer`, `event_{EventID}_gamemaster`, `event_{EventID}_organizer`, `event_{EventID}_display`
-- **Shape:** Fat ping (same pattern as `Op.CastDisplay` — all interlude fields at root level plus `Action`, `EventID`, and nested `Payload` containing the Face `"interlude"` object):
+- **Target Groups (unchanged, 4 groups):** `event_{EventID}_gamer`, `event_{EventID}_gamemaster`, `event_{EventID}_organizer`, `event_{EventID}_display`
+- **Shape:** Fat ping (same pattern as `Op.CastDisplay` — all interlude fields at root level plus `Action`, `EventID`, and nested `Payload` containing the Face `"interlude"` object). For extra-game interludes, the fat ping carries the extra-game Face `"interlude"` fields (`Kind: "extra"`, `ExtraQuestionID`, `FastestRecordBroken`, `Next.ExtraQuestionID`) both at root level and inside `Payload`:
 
 ```json
 {
@@ -491,13 +651,13 @@ When `OP.tblEventSettings.Screen = 'interlude'`, the single-row `OpLive` dataset
 2. **`Op.React`** (normal `main_quiz`, non-`no_options`):
    - Preserves the unique `(EventQuestionID, EventUserID)` UPSERT on `OP.tblQuestionReaction`.
    - Logs every reaction tap into `OP.tblQuestionReactionLog` and increments the corresponding `OP.tblEventQuestion` counter (`ReactHeart`, `ReactLaugh`, `ReactFire`, `ReactSad`, `ReactPoop`) on every `Op.React`. Accepts both canonical keys (`heart`, `laugh`, `fire`, `sad`, `poop`) and Unicode glyphs (`❤️`/`❤`, `😂`/`🤣`, `🔥`, `😢`/`😭`, `💩`) via binary-collation safe matching.
-3. **`Op.StopQuestion`** (normal `main_quiz`, non-`no_options`):
-   - Does **NOT** switch `Screen` / `DisplayCast.Face` to `"interlude"` and does **NOT** emit an `Op.ShowInterlude` SignalR event.
-   - Reconciles `OP.tblEventQuestion` (`SubmittedTotal`, `CorrectTotal`, `FastestElapsedSec`, `FastestNickname`, `FastestTeamName`, and `React*` from `OP.tblQuestionReactionLog` when present) so EVENT/NOW stats are guaranteed current.
+3. **`Op.StopQuestion` / `Op.StopExtraQuestion`**:
+   - Does **NOT** switch `Screen` / `DisplayCast.Face` to `"interlude"` and does **NOT** emit an `Op.ShowInterlude` SignalR event (unchanged for both normal and extra questions).
+   - For normal `main_quiz` non-`no_options` questions, reconciles `OP.tblEventQuestion` (`SubmittedTotal`, `CorrectTotal`, `FastestElapsedSec`, `FastestNickname`, `FastestTeamName`, and `React*` from `OP.tblQuestionReactionLog` when present) so EVENT/NOW stats are guaranteed current.
    - Merges recap snapshot into `OP.tblEventQuestionRecap` (`AnsweredCount`, `CorrectCount`, `RosterCount`, `Fastest*`, `Global*`, `Next*`, `ReactionSummaryJson`, `ComputedAtUtc`, `StateVersion`).
 4. **`Op.ShowInterlude`**:
-   - Skips `no_options` and extra-game questions (returns HTTP 200 no-op).
-   - Emits paired `Now` vs `AllTime` payload (`Screen: "interlude"`, `Face: "interlude"`).
+   - Supports both normal `main_quiz` and extra-game (`tblRoundType.Code != 'main_quiz'`) questions; skips `no_options` only (returns HTTP 200 no-op).
+   - Emits paired `Now` vs `AllTime` payload (`Screen: "interlude"`, `Face: "interlude"`), and on the extra-game path adds `Kind: "extra"`, `ExtraQuestionID`, `FastestRecordBroken`, and `Next.ExtraQuestionID` (with live `OP.tblAnswer` / `OP.tblQuestionReactionLog` fallback when `OP.tblEventQuestion` NOW stats are 0).
 5. **`Op.CloseRound`**:
    - Merges unsynced (`SyncFlg = 0`) normal `main_quiz` non-`no_options` `OP.tblEventQuestion` rows in the round into `OP.tblQuestion` (`SubmittedTotal`, `CorrectTotal`, `ReactHeart/Laugh/Fire/Sad/Poop` additive; `FastestElapsedSec`/`FastestNickname`/`FastestTeamName` updated with `MIN` logic where new `FastestElapsedSec < existing`), then sets `SyncFlg = 1` on merged `OP.tblEventQuestion` rows.
 6. **`Op.ResetRound`**:
