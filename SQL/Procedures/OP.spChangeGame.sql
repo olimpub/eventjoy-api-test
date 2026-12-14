@@ -56,9 +56,11 @@ BEGIN
         DECLARE @BlobBaseUrl NVARCHAR(200) = N'https://eventjoyteststorage.blob.core.windows.net/op-media/' + CAST(@EventID AS NVARCHAR(20)) + N'/';
 
         DECLARE @SignalRTargets TABLE (TargetGroup NVARCHAR(100), EventName NVARCHAR(50), CustomPayload NVARCHAR(MAX));
-        DECLARE @DisconnectConns TABLE (ConnectionId NVARCHAR(128));
+        DECLARE @DisconnectConns TABLE (ConnectionId NVARCHAR(128), RoleGroup NVARCHAR(32));
         DECLARE @OutPing NVARCHAR(MAX) = NULL;
         DECLARE @CardEQID INT = NULL;
+        DECLARE @ReturnDesc NVARCHAR(400) = N'Sikeres művelet';
+        DECLARE @ResultJson NVARCHAR(MAX) = NULL;
 
         BEGIN TRANSACTION;
 
@@ -2902,62 +2904,10 @@ BEGIN
         BEGIN
             DECLARE @ResetRoundID INT = COALESCE(JSON_VALUE(@Json, '$.Payload.RoundID'), JSON_VALUE(@Json, '$.Payload.RoundId'));
 
-            DELETE FROM [OP].[tblAnswerItem] WHERE AnswerID IN (SELECT id FROM [OP].[tblAnswer] WHERE EventQuestionID IN (SELECT id FROM [OP].[tblEventQuestion] WHERE RoundID = @ResetRoundID));
-            DELETE FROM [OP].[tblAnswer] WHERE EventQuestionID IN (SELECT id FROM [OP].[tblEventQuestion] WHERE RoundID = @ResetRoundID);
-            DELETE FROM [OP].[tblQuestionScore] WHERE EventQuestionID IN (SELECT id FROM [OP].[tblEventQuestion] WHERE RoundID = @ResetRoundID);
-            DELETE FROM [OP].[tblShadowScore] WHERE EventQuestionID IN (SELECT id FROM [OP].[tblEventQuestion] WHERE RoundID = @ResetRoundID);
-            DELETE FROM [OP].[tblRoundScore] WHERE RoundID = @ResetRoundID;
-            DELETE FROM [OP].[tblShadowRoundScore] WHERE RoundID = @ResetRoundID;
-            IF OBJECT_ID('[OP].[tblEventQuestionRecap]', 'U') IS NOT NULL
-                DELETE FROM [OP].[tblEventQuestionRecap] WHERE EventQuestionID IN (SELECT id FROM [OP].[tblEventQuestion] WHERE RoundID = @ResetRoundID);
-            IF OBJECT_ID('[OP].[tblQuestionReaction]', 'U') IS NOT NULL
-                DELETE FROM [OP].[tblQuestionReaction] WHERE EventQuestionID IN (SELECT id FROM [OP].[tblEventQuestion] WHERE RoundID = @ResetRoundID);
-            IF OBJECT_ID('[OP].[tblQuestionReactionLog]', 'U') IS NOT NULL
-                DELETE FROM [OP].[tblQuestionReactionLog] WHERE EventQuestionID IN (SELECT id FROM [OP].[tblEventQuestion] WHERE RoundID = @ResetRoundID);
-
-            UPDATE p
-            SET p.ActiveFlg = 0
-            FROM [OP].[tblPenalty] p
-            JOIN [OP].[tblPenaltyType] pt ON p.PenaltyTypeID = pt.id
-            WHERE p.EventID = @EventID
-              AND p.ActiveFlg = 1
-              AND (
-                  pt.Code = 'mozaik_wrong'
-                  OR (
-                      pt.Code IN ('mozaik_correct', 'karaoke_pro')
-                      AND EXISTS (
-                          SELECT 1 FROM [OP].[tblRound] rReset
-                          JOIN [OP].[tblRoundType] rtReset ON rReset.RoundTypeID = rtReset.id
-                          WHERE rReset.id = @ResetRoundID AND rtReset.Code = 'manual_display'
-                      )
-                  )
-              );
-
-            -- ResetRound: nullázza az EQ statisztikákat és SyncFlg = 0 (tblQuestion érintetlen marad)
-            UPDATE [OP].[tblEventQuestion]
-            SET StatusCode = 'pending',
-                StartedAtUtc = NULL,
-                AnswerStartedAtUtc = NULL,
-                StoppedAtUtc = NULL,
-                ClockPaused = 0,
-                ClockLeftMs = NULL,
-                MosaicTipEventUserID = NULL,
-                MosaicTipTeamID = NULL,
-                SubmittedTotal = 0,
-                CorrectTotal = 0,
-                ReactHeart = 0,
-                ReactLaugh = 0,
-                ReactFire = 0,
-                ReactSad = 0,
-                ReactPoop = 0,
-                FastestElapsedSec = NULL,
-                FastestNickname = NULL,
-                FastestTeamName = NULL,
-                SyncFlg = 0
-            WHERE RoundID = @ResetRoundID;
-
-            DECLARE @PendingStID INT = (SELECT id FROM [OP].[tblRoundStatus] WHERE Code = 'pending');
-            UPDATE [OP].[tblRound] SET RoundStatusID = @PendingStID, FocusedEventQuestionID = NULL WHERE id = @ResetRoundID AND EventID = @EventID;
+            EXEC [OP].[spResetRoundData]
+                @EventID = @EventID,
+                @RoundID = @ResetRoundID,
+                @Now = @Now;
 
             SET @OutPing = (
                 SELECT
@@ -2966,6 +2916,151 @@ BEGIN
                     @ResetRoundID AS RoundID,
                     @NextStateVersion AS StateVersion,
                     JSON_QUERY((SELECT @ResetRoundID AS RoundID, @NextStateVersion AS StateVersion FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)) AS Payload
+                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+            );
+        END
+        ELSE IF @Action = N'Op.ResetEvent'
+        BEGIN
+            DECLARE @RE_Confirm NVARCHAR(50) = JSON_VALUE(@Json, '$.Payload.Confirm');
+            IF @RE_Confirm IS NULL OR @RE_Confirm COLLATE Latin1_General_CS_AS != N'RESET'
+            BEGIN
+                THROW 50040, N'A teljes esemény visszaállításához a Payload.Confirm mezőnek pontosan "RESET" értékűnek kell lennie.', 1;
+            END
+
+            IF NOT EXISTS (SELECT 1 FROM [EJ].[tblEvent] WHERE id = @EventID)
+            BEGIN
+                THROW 50040, N'Az esemény nem található.', 1;
+            END
+
+            -- 1. Minden forduló + extra játék visszaállítása (közös OP.spResetRoundData logika; tblQuestion / seed backup érintetlen)
+            DECLARE @RE_Rounds INT = 0;
+            DECLARE @RE_Answers INT = 0;
+            DECLARE @RE_Scores INT = 0;
+
+            EXEC [OP].[spResetRoundData]
+                @EventID = @EventID,
+                @RoundID = NULL,
+                @Now = @Now,
+                @RoundsAffected = @RE_Rounds OUTPUT,
+                @AnswersDeleted = @RE_Answers OUTPUT,
+                @ScoresDeleted = @RE_Scores OUTPUT;
+
+            -- 2. Esemény-szintű OP állapot alapra (beállítások megtartása: DeskCountHint, MaxTeamSize, PlannedDurationMin, ShadowAwardFlg, CurrentFlg)
+            UPDATE [OP].[tblEventSettings]
+            SET PlayerFace = N'idle',
+                Screen = N'idle',
+                ScreenJson = NULL,
+                AnswerStartedAtUtc = NULL,
+                UpdatedAtUtc = @Now
+            WHERE EventID = @EventID;
+
+            DELETE FROM [OP].[DisplayCast]
+            WHERE EventID = @EventID;
+
+            IF OBJECT_ID('[OP].[tblDisplayBoard]', 'U') IS NOT NULL
+                DELETE FROM [OP].[tblDisplayBoard] WHERE EventID = @EventID;
+
+            IF OBJECT_ID('[OP].[tblBonusProof]', 'U') IS NOT NULL
+                DELETE FROM [OP].[tblBonusProof] WHERE EventID = @EventID;
+
+            -- 3. Csapatok / játékosok: OP.tblTeam fix kabala-csapat sorok maradnak (TeamsDeleted = 0), minden játékos kikerül
+            DECLARE @RE_TeamMembersCleared INT = 0;
+            DECLARE @RE_TeamsDeleted INT = 0;
+
+            SELECT @RE_TeamMembersCleared = COUNT(*)
+            FROM [OP].[tblTeamMember] tm
+            JOIN [OP].[tblTeam] t ON tm.TeamID = t.id
+            WHERE t.EventID = @EventID
+              AND tm.ActiveFlg = 1;
+
+            UPDATE tm
+            SET tm.ActiveFlg = 0,
+                tm.LastSeenUtc = NULL
+            FROM [OP].[tblTeamMember] tm
+            JOIN [OP].[tblTeam] t ON tm.TeamID = t.id
+            WHERE t.EventID = @EventID
+              AND (tm.ActiveFlg = 1 OR tm.LastSeenUtc IS NOT NULL);
+
+            -- 4. Kapcsolatok: esemény összes játékos (gamer) és kijelző (display) kapcsolat törlése / lekapcsolása
+            DECLARE @RE_ConnectionsDropped INT = 0;
+
+            UPDATE [PTA].[tblEventDisplayToken]
+            SET TokenActiveFlg = 0
+            WHERE EventID = @EventID
+              AND Module = 'op'
+              AND TokenActiveFlg = 1;
+
+            IF OBJECT_ID('[OP].[tblDisplayToken]', 'U') IS NOT NULL
+            BEGIN
+                UPDATE [OP].[tblDisplayToken]
+                SET ActiveFlg = 0
+                WHERE EventID = @EventID
+                  AND ActiveFlg = 1;
+            END
+
+            IF OBJECT_ID('[OP].[tblClientConnection]', 'U') IS NOT NULL
+            BEGIN
+                INSERT INTO @DisconnectConns (ConnectionId, RoleGroup)
+                SELECT DISTINCT ConnectionId, RoleGroup
+                FROM [OP].[tblClientConnection]
+                WHERE EventID = @EventID
+                  AND ActiveFlg = 1
+                  AND RoleGroup IN ('gamer', 'display');
+
+                SELECT @RE_ConnectionsDropped = COUNT(DISTINCT ConnectionId)
+                FROM @DisconnectConns;
+
+                DELETE FROM [OP].[tblClientConnection]
+                WHERE EventID = @EventID
+                  AND RoleGroup IN ('gamer', 'display');
+            END
+
+            -- 5. SignalR: Op.EventReset (mind a 4 OP csoport) + Op.ConnectionsChanged (gamemaster + organizer)
+            DECLARE @RE_InnerPayload NVARCHAR(MAX) = (
+                SELECT
+                    @EventID AS EventID,
+                    @NextStateVersion AS StateVersion
+                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+            );
+
+            DECLARE @RE_EventResetPing NVARCHAR(MAX) = (
+                SELECT
+                    N'Op.EventReset' AS Action,
+                    @EventID AS EventID,
+                    @NextStateVersion AS StateVersion,
+                    JSON_QUERY(@RE_InnerPayload) AS Payload
+                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+            );
+
+            DECLARE @RE_ConnPing NVARCHAR(MAX) = (
+                SELECT
+                    N'Op.ConnectionsChanged' AS Action,
+                    @EventID AS EventID,
+                    @NextStateVersion AS StateVersion,
+                    JSON_QUERY(@RE_InnerPayload) AS Payload
+                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+            );
+
+            INSERT INTO @SignalRTargets (TargetGroup, EventName, CustomPayload) VALUES
+                ('event_' + CAST(@EventID AS VARCHAR) + '_gamer', N'Op.EventReset', @RE_EventResetPing),
+                ('event_' + CAST(@EventID AS VARCHAR) + '_gamemaster', N'Op.EventReset', @RE_EventResetPing),
+                ('event_' + CAST(@EventID AS VARCHAR) + '_organizer', N'Op.EventReset', @RE_EventResetPing),
+                ('event_' + CAST(@EventID AS VARCHAR) + '_display', N'Op.EventReset', @RE_EventResetPing),
+                ('event_' + CAST(@EventID AS VARCHAR) + '_gamemaster', N'Op.ConnectionsChanged', @RE_ConnPing),
+                ('event_' + CAST(@EventID AS VARCHAR) + '_organizer', N'Op.ConnectionsChanged', @RE_ConnPing);
+
+            -- 6. Válasz JSON
+            SET @ReturnDesc = N'Az esemény alaphelyzetbe állítva.';
+            SET @ResultJson = (
+                SELECT
+                    @EventID AS EventID,
+                    @NextStateVersion AS StateVersion,
+                    @RE_Rounds AS [Counts.Rounds],
+                    @RE_Answers AS [Counts.Answers],
+                    @RE_Scores AS [Counts.Scores],
+                    @RE_TeamMembersCleared AS [Counts.TeamMembersCleared],
+                    @RE_TeamsDeleted AS [Counts.TeamsDeleted],
+                    @RE_ConnectionsDropped AS [Counts.ConnectionsDropped]
                 FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
             );
         END
@@ -3104,8 +3199,8 @@ BEGIN
 
             IF OBJECT_ID('[OP].[tblClientConnection]', 'U') IS NOT NULL
             BEGIN
-                INSERT INTO @DisconnectConns (ConnectionId)
-                SELECT DISTINCT ConnectionId
+                INSERT INTO @DisconnectConns (ConnectionId, RoleGroup)
+                SELECT DISTINCT ConnectionId, N'display'
                 FROM [OP].[tblClientConnection]
                 WHERE EventID = @EventID
                   AND RoleGroup = 'display'
@@ -3694,17 +3789,17 @@ BEGIN
                 ('event_' + CAST(@EventID AS VARCHAR) + '_display', @Action, @OutPing);
         END
 
-        UPDATE [OP].[tblEventSettings] SET StateVersion = StateVersion + 1 WHERE EventID = @EventID;
+        UPDATE [OP].[tblEventSettings] SET StateVersion = ISNULL(StateVersion, 0) + 1 WHERE EventID = @EventID;
 
         COMMIT TRANSACTION;
 
-        SELECT 1 AS ReturnValue, N'Sikeres művelet' AS ReturnDescription;
+        SELECT 1 AS ReturnValue, @ReturnDesc AS ReturnDescription, @ResultJson AS ResultJson;
         SELECT TargetGroup, EventName, CustomPayload AS PayloadJson FROM @SignalRTargets;
-        SELECT ConnectionId FROM @DisconnectConns;
+        SELECT ConnectionId, RoleGroup FROM @DisconnectConns;
     END TRY
     BEGIN CATCH
         IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
-        SELECT -1 AS ReturnValue, ERROR_MESSAGE() AS ReturnDescription;
+        SELECT -1 AS ReturnValue, ERROR_MESSAGE() AS ReturnDescription, CAST(NULL AS NVARCHAR(MAX)) AS ResultJson;
     END CATCH
 END
 GO

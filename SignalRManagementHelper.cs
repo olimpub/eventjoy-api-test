@@ -78,12 +78,14 @@ namespace EventJoy.Api
             }
         }
 
-        public static async Task RemoveAndCloseDisplayConnectionAsync(long eventId, string connectionId)
+        public static async Task RemoveAndCloseConnectionAsync(long eventId, string connectionId, string roleGroup, string reason = "Disconnected")
         {
             if (string.IsNullOrWhiteSpace(connectionId)) return;
             if (!TryParseConnectionString(out string endpoint, out string accessKey)) return;
 
-            string groupName = $"event_{eventId}_display";
+            string normalizedRole = string.IsNullOrWhiteSpace(roleGroup) ? "display" : roleGroup.Trim().ToLowerInvariant();
+            string groupName = $"event_{eventId}_{normalizedRole}";
+            string safeReason = string.IsNullOrWhiteSpace(reason) ? "Disconnected" : reason.Trim();
 
             try
             {
@@ -98,7 +100,7 @@ namespace EventJoy.Api
             try
             {
                 string connBaseUrl = $"{endpoint}/api/v1/hubs/eventHub/connections/{Uri.EscapeDataString(connectionId)}";
-                string connUrl = $"{connBaseUrl}?reason=DisplayDisconnected";
+                string connUrl = $"{connBaseUrl}?reason={Uri.EscapeDataString(safeReason)}";
                 string connToken = GenerateRestJwt(connBaseUrl, accessKey);
                 using var connReq = new HttpRequestMessage(HttpMethod.Delete, connUrl);
                 connReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", connToken);
@@ -106,6 +108,9 @@ namespace EventJoy.Api
             }
             catch { }
         }
+
+        public static Task RemoveAndCloseDisplayConnectionAsync(long eventId, string connectionId)
+            => RemoveAndCloseConnectionAsync(eventId, connectionId, "display", "DisplayDisconnected");
 
         public static bool ShouldEmitConnectionsChanged(long eventId)
         {

@@ -77,6 +77,7 @@ namespace EventJoy.Api
                 }
 
                 bool isSubmitAnswer = string.Equals(data.Action, "Op.SubmitAnswer", StringComparison.OrdinalIgnoreCase);
+                bool isResetEvent = string.Equals(data.Action, "Op.ResetEvent", StringComparison.OrdinalIgnoreCase);
                 string jsonForProc = requestBody;
                 int? serverElapsedMs = null;
                 bool? serverCorrectFlg = null;
@@ -84,6 +85,7 @@ namespace EventJoy.Api
 
                 int returnValue = -1;
                 string returnDescription = "Ismeretlen hiba";
+                string? resultJson = null;
 
                 using (var conn = new SqlConnection(_connectionString))
                 {
@@ -106,7 +108,7 @@ namespace EventJoy.Api
                     }
 
                     var rawOutbox = new List<(string TargetGroup, string EventName, string PayloadJson)>();
-                    var disconnectConnIds = new List<string>();
+                    var disconnectConns = new List<(string ConnectionId, string RoleGroup)>();
                     bool? allowConnChanged = null;
 
                     using (var cmd = new SqlCommand("[OP].[spChangeGame]", conn))
@@ -134,6 +136,14 @@ namespace EventJoy.Api
                             {
                                 returnValue = Convert.ToInt32(reader["ReturnValue"]);
                                 returnDescription = reader["ReturnDescription"]?.ToString() ?? string.Empty;
+                                for (int i = 0; i < reader.FieldCount; i++)
+                                {
+                                    if (string.Equals(reader.GetName(i), "ResultJson", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        resultJson = reader.IsDBNull(i) ? null : reader.GetString(i);
+                                        break;
+                                    }
+                                }
                             }
 
                             // Második ResultSet: SignalR Service Bus Outbox!
@@ -149,23 +159,43 @@ namespace EventJoy.Api
                                     {
                                         if (eventName == "Op.ConnectionsChanged")
                                         {
-                                            allowConnChanged ??= SignalRManagementHelper.ShouldEmitConnectionsChanged(data.EventID);
-                                            if (!allowConnChanged.Value) continue;
+                                            if (isResetEvent)
+                                            {
+                                                allowConnChanged = true;
+                                            }
+                                            else
+                                            {
+                                                allowConnChanged ??= SignalRManagementHelper.ShouldEmitConnectionsChanged(data.EventID);
+                                                if (!allowConnChanged.Value) continue;
+                                            }
                                         }
 
                                         rawOutbox.Add((targetGroup, eventName, payloadJson));
                                     }
                                 }
 
-                                // Harmadik ResultSet (opcionális): lezárandó SignalR kapcsolatok (Op.DisconnectDisplays)
+                                // Harmadik ResultSet (opcionális): lezárandó SignalR kapcsolatok (Op.DisconnectDisplays, Op.ResetEvent)
                                 if (await reader.NextResultAsync())
                                 {
+                                    int roleGroupOrdinal = -1;
+                                    for (int i = 0; i < reader.FieldCount; i++)
+                                    {
+                                        if (string.Equals(reader.GetName(i), "RoleGroup", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            roleGroupOrdinal = i;
+                                            break;
+                                        }
+                                    }
+
                                     while (await reader.ReadAsync())
                                     {
                                         var cid = reader["ConnectionId"]?.ToString();
                                         if (!string.IsNullOrWhiteSpace(cid))
                                         {
-                                            disconnectConnIds.Add(cid);
+                                            string roleGroup = roleGroupOrdinal >= 0 && !reader.IsDBNull(roleGroupOrdinal)
+                                                ? reader.GetString(roleGroupOrdinal)
+                                                : "display";
+                                            disconnectConns.Add((cid, string.IsNullOrWhiteSpace(roleGroup) ? "display" : roleGroup));
                                         }
                                     }
                                 }
@@ -231,16 +261,18 @@ namespace EventJoy.Api
                         }
                     }
 
-                    if (returnValue == 1 && disconnectConnIds.Count > 0)
+                    if (returnValue == 1 && disconnectConns.Count > 0)
                     {
                         await Task.Delay(200);
-                        await Task.WhenAll(disconnectConnIds.Select(
-                            cid => SignalRManagementHelper.RemoveAndCloseDisplayConnectionAsync(data.EventID, cid)));
+                        string closeReason = isResetEvent ? "EventReset" : "DisplayDisconnected";
+                        await Task.WhenAll(disconnectConns.Select(
+                            c => SignalRManagementHelper.RemoveAndCloseConnectionAsync(data.EventID, c.ConnectionId, c.RoleGroup, closeReason)));
                     }
 
                     if (returnValue == 1 && (
                         string.Equals(data.Action, "Op.DisconnectDisplays", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(data.Action, "Op.ClearTeamMembers", StringComparison.OrdinalIgnoreCase)))
+                        string.Equals(data.Action, "Op.ClearTeamMembers", StringComparison.OrdinalIgnoreCase) ||
+                        isResetEvent))
                     {
                         OlimpubDataEndpoints.InvalidateConnectionsCache(data.EventID);
                     }
@@ -258,6 +290,34 @@ namespace EventJoy.Api
                 {
                     // Op.SubmitAnswer válasz NEM tartalmaz Correct vagy Ratio mezőt
                     await response.WriteAsJsonAsync(new { ReturnValue = 1 });
+                }
+                else if (!string.IsNullOrWhiteSpace(resultJson))
+                {
+                    var parsedObj = JsonNode.Parse(resultJson) as JsonObject;
+                    if (parsedObj != null)
+                    {
+                        var outObj = new JsonObject
+                        {
+                            ["ReturnValue"] = 1,
+                            ["ReturnDescription"] = returnDescription
+                        };
+                        foreach (var kv in parsedObj)
+                        {
+                            outObj[kv.Key] = kv.Value?.DeepClone();
+                        }
+                        outObj["Result2"] = parsedObj.DeepClone();
+
+                        response.Headers.Add("Content-Type", "application/json; charset=utf-8");
+                        await response.WriteStringAsync(outObj.ToJsonString());
+                    }
+                    else
+                    {
+                        await response.WriteAsJsonAsync(new
+                        {
+                            ReturnValue = 1,
+                            ReturnDescription = returnDescription
+                        });
+                    }
                 }
                 else
                 {
