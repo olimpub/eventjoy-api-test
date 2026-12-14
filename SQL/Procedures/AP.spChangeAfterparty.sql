@@ -1108,6 +1108,40 @@ BEGIN
         END
 
         -- =====================================================================
+        -- 11b. Ap.ClearSetlist
+        -- =====================================================================
+        ELSE IF @Action = N'Ap.ClearSetlist'
+        BEGIN
+            IF @SessionId IS NULL OR @SessionStatus = N'Ended'
+            BEGIN
+                ROLLBACK TRANSACTION;
+                SELECT CAST(-1 AS INT) AS ReturnValue, N'Nincs nyitott afterparty szesszió.' AS ReturnDescription, CAST(NULL AS NVARCHAR(MAX)) AS ResultJson;
+                RETURN;
+            END
+
+            UPDATE [AP].[Wishes]
+            SET ResolvedSetlistItemId = NULL,
+                UpdatedAt = @Now
+            WHERE ResolvedSetlistItemId IN (
+                SELECT Id FROM [AP].[SetlistItems] WHERE SessionId = @SessionId
+            );
+
+            DECLARE @CS_DeletedCount INT = 0;
+
+            DELETE FROM [AP].[SetlistItems]
+            WHERE SessionId = @SessionId;
+
+            SET @CS_DeletedCount = @@ROWCOUNT;
+
+            UPDATE [AP].[AfterpartySessions] SET StateVersion = StateVersion + 1, UpdatedAt = @Now WHERE Id = @SessionId;
+            SELECT @StateVersion = StateVersion FROM [AP].[AfterpartySessions] WHERE Id = @SessionId;
+
+            SET @EmitSetlist = 1;
+            SET @ReturnDesc = N'Setlist kiürítve.';
+            SET @ResultJson = (SELECT @SessionId AS SessionId, @StateVersion AS StateVersion, @CS_DeletedCount AS DeletedCount FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+        END
+
+        -- =====================================================================
         -- 12. Ap.AcceptWish
         -- =====================================================================
         ELSE IF @Action = N'Ap.AcceptWish'
