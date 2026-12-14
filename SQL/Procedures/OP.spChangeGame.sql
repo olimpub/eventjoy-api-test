@@ -2427,29 +2427,28 @@ BEGIN
                 END;
             END
 
-            DECLARE @MyEventUserID2 BIGINT = (SELECT TOP 1 id FROM [EJ].[tblEventUser] WHERE EventID = @EventID AND UserID = @UserID AND ActiveFlg = 1);
-            IF @MyEventUserID2 IS NULL THROW 50033, N'Nem vagy bejelentkezve az eseményre!', 1;
+            IF @CallerEventUserID IS NULL THROW 50033, N'Nem vagy bejelentkezve az eseményre!', 1;
 
             UPDATE [OP].[tblTeamMember]
             SET LastSeenUtc = @NowUtc
-            WHERE EventUserID = @MyEventUserID2 AND ActiveFlg = 1
+            WHERE EventUserID = @CallerEventUserID AND ActiveFlg = 1
               AND (LastSeenUtc IS NULL OR LastSeenUtc < DATEADD(SECOND, -60, @NowUtc));
 
             DECLARE @HadPriorActiveAnswer BIT = CASE
                 WHEN EXISTS (
                     SELECT 1
                     FROM [OP].[tblAnswer]
-                    WHERE EventUserID = @MyEventUserID2
+                    WHERE EventUserID = @CallerEventUserID
                       AND EventQuestionID = @SUB_EventQuestionID
                       AND ActiveFlg = 1
                 ) THEN 1 ELSE 0
             END;
 
-            UPDATE [OP].[tblAnswer] SET ActiveFlg = 0 WHERE EventUserID = @MyEventUserID2 AND EventQuestionID = @SUB_EventQuestionID;
+            UPDATE [OP].[tblAnswer] SET ActiveFlg = 0 WHERE EventUserID = @CallerEventUserID AND EventQuestionID = @SUB_EventQuestionID;
 
             DECLARE @AnsId INT;
             INSERT INTO [OP].[tblAnswer] (EventQuestionID, EventUserID, ReceivedAtUtc, ElapsedMs, ActiveFlg)
-            VALUES (@SUB_EventQuestionID, @MyEventUserID2, @Now, @SUB_ElapsedMs, 1);
+            VALUES (@SUB_EventQuestionID, @CallerEventUserID, @Now, @SUB_ElapsedMs, 1);
             SET @AnsId = SCOPE_IDENTITY();
 
             DECLARE @ItemsJson NVARCHAR(MAX) = JSON_QUERY(@Json, '$.Payload.Items');
@@ -2515,13 +2514,13 @@ BEGIN
                             )
                         FROM [EJ].[tblEventUser] eu
                         JOIN [EJ].[tblUser] u ON u.id = eu.UserID
-                        WHERE eu.id = @MyEventUserID2;
+                        WHERE eu.id = @CallerEventUserID;
 
                         SELECT TOP 1 @SubTeamName = k.Name
                         FROM [OP].[tblTeamMember] tm
                         JOIN [OP].[tblTeam] t ON t.id = tm.TeamID AND t.EventID = @EventID AND t.ActiveFlg = 1
                         JOIN [OP].[tblKabala] k ON k.id = t.KabalaID
-                        WHERE tm.EventUserID = @MyEventUserID2 AND tm.ActiveFlg = 1
+                        WHERE tm.EventUserID = @CallerEventUserID AND tm.ActiveFlg = 1
                         ORDER BY tm.id DESC;
                     END
 

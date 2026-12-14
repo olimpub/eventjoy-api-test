@@ -288,8 +288,18 @@ namespace EventJoy.Api
                 var response = req.CreateResponse(System.Net.HttpStatusCode.OK);
                 if (isSubmitAnswer)
                 {
-                    // Op.SubmitAnswer válasz NEM tartalmaz Correct vagy Ratio mezőt
-                    await response.WriteAsJsonAsync(new { ReturnValue = 1 });
+                    // Csak a beküldő HTTP válasza (nincs SignalR): interlude GET helyett memóriába cache-elhető.
+                    var body = new Dictionary<string, object?> { ["ReturnValue"] = 1 };
+                    if (serverRatio.HasValue)
+                    {
+                        body["MyAnswerRatio"] = serverRatio.Value;
+                        body["MyAnswerCorrect"] = serverRatio.Value >= 1.0000m;
+                    }
+                    else if (serverCorrectFlg.HasValue)
+                    {
+                        body["MyAnswerCorrect"] = serverCorrectFlg.Value;
+                    }
+                    await response.WriteAsJsonAsync(body);
                 }
                 else if (!string.IsNullOrWhiteSpace(resultJson))
                 {
