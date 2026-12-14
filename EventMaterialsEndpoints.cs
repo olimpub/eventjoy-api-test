@@ -9,6 +9,7 @@ using Microsoft.Azure.Functions.Worker.Http;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Azure.Storage.Sas;
 
 namespace EventJoy.Api
@@ -75,6 +76,55 @@ namespace EventJoy.Api
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error generating SAS token");
+                return req.CreateResponse(HttpStatusCode.InternalServerError);
+            }
+        }
+
+        [Function("UploadEventMaterialFile")]
+        public async Task<HttpResponseData> UploadEventMaterialFile(
+            [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "event/{eventId:long}/materials/file")] HttpRequestData req,
+            long eventId)
+        {
+            int? userId = JwtValidator.ValidateTokenAndGetUserId(req, _jwtSecret);
+            if (userId == null) return req.CreateResponse(HttpStatusCode.Unauthorized);
+
+            var query = System.Web.HttpUtility.ParseQueryString(req.Url.Query);
+            string fileName = Path.GetFileName(query["fileName"] ?? "photo.jpg");
+            if (string.IsNullOrWhiteSpace(fileName)) fileName = "photo.jpg";
+
+            string contentType = req.Headers.TryGetValues("Content-Type", out var types)
+                ? types.FirstOrDefault() ?? "application/octet-stream"
+                : "application/octet-stream";
+            contentType = contentType.Split(';')[0].Trim();
+            if (!contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                return req.CreateResponse(HttpStatusCode.BadRequest);
+
+            await using var buffer = new MemoryStream();
+            await req.Body.CopyToAsync(buffer);
+            if (buffer.Length <= 0 || buffer.Length > 5 * 1024 * 1024)
+                return req.CreateResponse(HttpStatusCode.BadRequest);
+            buffer.Position = 0;
+
+            try
+            {
+                var blobServiceClient = new BlobServiceClient(_storageConnectionString);
+                var containerClient = blobServiceClient.GetBlobContainerClient("materials");
+                await containerClient.CreateIfNotExistsAsync(PublicAccessType.None);
+
+                string safeName = string.Concat(fileName.Select(ch => char.IsLetterOrDigit(ch) || ch is '.' or '-' or '_' ? ch : '_'));
+                var blobClient = containerClient.GetBlobClient($"{Guid.NewGuid()}_{safeName}");
+                await blobClient.UploadAsync(buffer, new BlobUploadOptions
+                {
+                    HttpHeaders = new BlobHttpHeaders { ContentType = contentType }
+                });
+
+                var res = req.CreateResponse(HttpStatusCode.OK);
+                await res.WriteAsJsonAsync(new { BlobUrl = blobClient.Uri.ToString() });
+                return res;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error uploading material file for event {EventId}", eventId);
                 return req.CreateResponse(HttpStatusCode.InternalServerError);
             }
         }

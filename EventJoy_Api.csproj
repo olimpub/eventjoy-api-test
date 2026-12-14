@@ -27,4 +27,42 @@
   </ItemGroup>  <ItemGroup>
     <Compile Remove="SysadminEndpoints.cs" />
   </ItemGroup>
+
+  <!-- Linux Function App: Afterparty YouTube import (yt-dlp + ffmpeg). Populate via scripts/ensure-ap-yt-tools-linux.ps1 -->
+  <ItemGroup>
+    <Content Include="tools\linux\yt-dlp" Condition="Exists('tools\linux\yt-dlp')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <TargetPath>tools\yt-dlp</TargetPath>
+    </Content>
+    <Content Include="tools\linux\ffmpeg" Condition="Exists('tools\linux\ffmpeg')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <TargetPath>tools\ffmpeg</TargetPath>
+    </Content>
+    <Content Include="tools\linux\ffprobe" Condition="Exists('tools\linux\ffprobe')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <TargetPath>tools\ffprobe</TargetPath>
+    </Content>
+  </ItemGroup>
+
+  <!-- Windows local dev / Windows Function App: populate via scripts/ensure-ap-yt-tools-windows.ps1 -->
+  <ItemGroup>
+    <Content Include="tools\win\yt-dlp.exe" Condition="Exists('tools\win\yt-dlp.exe')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <TargetPath>tools\yt-dlp.exe</TargetPath>
+    </Content>
+    <Content Include="tools\win\ffmpeg.exe" Condition="Exists('tools\win\ffmpeg.exe')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <TargetPath>tools\ffmpeg.exe</TargetPath>
+    </Content>
+    <Content Include="tools\win\ffprobe.exe" Condition="Exists('tools\win\ffprobe.exe')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <TargetPath>tools\ffprobe.exe</TargetPath>
+    </Content>
+  </ItemGroup>
 </Project>

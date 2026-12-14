@@ -21,6 +21,9 @@ builder.Services
     .AddApplicationInsightsTelemetryWorkerService()
     .ConfigureFunctionsApplicationInsights();
 
+builder.Services.AddSingleton<EventJoy.Api.AfterpartyYouTubeResolver>();
+builder.Services.AddSingleton<EventJoy.Api.AfterpartyMusicSearchService>();
+
 var sqlConnForLogging = Environment.GetEnvironmentVariable("SqlConnectionString");
 if (!string.IsNullOrEmpty(sqlConnForLogging))
 {

@@ -1031,6 +1031,99 @@ BEGIN
             WHERE EventPlayerID = @SSC_EventPlayerID
               AND EventID = @EventID;
         END
+        ELSE IF @Action = N'Pta.SetPlayerGrouping'
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM [EJ].[tblEventUser] eu
+                INNER JOIN [EJ].[tblEventRole] er ON eu.EventRoleID = er.id
+                INNER JOIN [EJ].[tblRole] r ON er.RoleID = r.id
+                WHERE eu.UserID = @UserID
+                  AND eu.EventID = @EventID
+                  AND eu.ActiveFlg = 1
+                  AND (r.RoleName IN (N'Organizer', N'Szervező', N'Házigazda', N'Tulajdonos') OR r.Code IN (N'organizer', N'host', N'owner') OR r.RoleTypeID = 1)
+            )
+            BEGIN
+                THROW 50403, N'Csak a szervező módosíthatja a csoportosítást.', 1;
+            END
+
+            DECLARE @PG_EventUserID BIGINT = TRY_CAST(JSON_VALUE(@Json, '$.Payload.EventUserID') AS BIGINT);
+            IF @PG_EventUserID IS NULL OR NOT EXISTS (
+                SELECT 1
+                FROM [EJ].[tblEventUser] eu
+                INNER JOIN [EJ].[tblEventRole] er ON eu.EventRoleID = er.id
+                INNER JOIN [EJ].[tblRole] r ON er.RoleID = r.id
+                WHERE eu.id = @PG_EventUserID
+                  AND eu.EventID = @EventID
+                  AND eu.ActiveFlg = 1
+                  AND r.RoleTypeID = 3
+            )
+            BEGIN
+                THROW 50404, N'Csak játékos csoportosítása szerkeszthető.', 1;
+            END
+
+            DECLARE @PG_OrgFlg BIT = 0, @PG_TeamFlg BIT = 0, @PG_RegionFlg BIT = 0, @PG_CompanyFlg BIT = 0;
+            SELECT
+                @PG_OrgFlg = OrganizationGrpFlg,
+                @PG_TeamFlg = TeamGrpFlg,
+                @PG_RegionFlg = RegionGrpFlg,
+                @PG_CompanyFlg = CompanyGrpFlg
+            FROM [PTA].[tblEventSettings]
+            WHERE EventID = @EventID;
+
+            IF @@ROWCOUNT = 0 OR (@PG_OrgFlg = 0 AND @PG_TeamFlg = 0 AND @PG_RegionFlg = 0 AND @PG_CompanyFlg = 0)
+            BEGIN
+                THROW 50400, N'Ehhez az eseményhez nincs bekapcsolt csoportosítás.', 1;
+            END
+
+            DECLARE @PG_OrgName NVARCHAR(100) = NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.OrganizationName'))), N'');
+            DECLARE @PG_TeamName NVARCHAR(100) = NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.TeamName'))), N'');
+            DECLARE @PG_RegionName NVARCHAR(100) = NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.RegionName'))), N'');
+            DECLARE @PG_CompanyName NVARCHAR(100) = NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.CompanyName'))), N'');
+
+            IF @PG_OrgFlg = 1 AND @PG_OrgName IS NULL THROW 50400, N'Hiányzó Szervezet.', 1;
+            IF @PG_TeamFlg = 1 AND @PG_TeamName IS NULL THROW 50400, N'Hiányzó Csapat.', 1;
+            IF @PG_RegionFlg = 1 AND @PG_RegionName IS NULL THROW 50400, N'Hiányzó Régió.', 1;
+            IF @PG_CompanyFlg = 1 AND @PG_CompanyName IS NULL THROW 50400, N'Hiányzó Cég.', 1;
+
+            IF EXISTS (
+                SELECT 1 FROM [PTA].[tblEventPlayer]
+                WHERE EventID = @EventID AND EventUserID = @PG_EventUserID
+            )
+            BEGIN
+                UPDATE [PTA].[tblEventPlayer]
+                SET OrganizationName = CASE WHEN @PG_OrgFlg = 1 THEN @PG_OrgName ELSE NULL END,
+                    TeamName = CASE WHEN @PG_TeamFlg = 1 THEN @PG_TeamName ELSE NULL END,
+                    RegionName = CASE WHEN @PG_RegionFlg = 1 THEN @PG_RegionName ELSE NULL END,
+                    CompanyName = CASE WHEN @PG_CompanyFlg = 1 THEN @PG_CompanyName ELSE NULL END,
+                    ActiveFlg = 1,
+                    LastUpdatedUserID = @UserID,
+                    updatedAt = @Now
+                WHERE EventID = @EventID
+                  AND EventUserID = @PG_EventUserID;
+            END
+            ELSE
+            BEGIN
+                DECLARE @PG_Nick NVARCHAR(100) = (
+                    SELECT TOP 1 LTRIM(RTRIM(CONCAT(ISNULL(u.LastName, N''), N' ', ISNULL(u.FirstName, N''))))
+                    FROM [EJ].[tblEventUser] eu
+                    INNER JOIN [EJ].[tblUser] u ON u.id = eu.UserID
+                    WHERE eu.id = @PG_EventUserID
+                );
+                INSERT INTO [PTA].[tblEventPlayer] (
+                    EventID, EventUserID, NickName, OrganizationName, TeamName, CompanyName, RegionName,
+                    ActiveFlg, ScoreCountFlg, LastUpdatedUserID, createdAt, updatedAt
+                )
+                VALUES (
+                    @EventID, @PG_EventUserID, NULLIF(@PG_Nick, N''),
+                    CASE WHEN @PG_OrgFlg = 1 THEN @PG_OrgName ELSE NULL END,
+                    CASE WHEN @PG_TeamFlg = 1 THEN @PG_TeamName ELSE NULL END,
+                    CASE WHEN @PG_CompanyFlg = 1 THEN @PG_CompanyName ELSE NULL END,
+                    CASE WHEN @PG_RegionFlg = 1 THEN @PG_RegionName ELSE NULL END,
+                    1, 1, @UserID, @Now, @Now
+                );
+            END
+        END
         ELSE
         BEGIN
             THROW 50002, N'Ismeretlen Action', 1;

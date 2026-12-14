@@ -50,6 +50,7 @@ BEGIN
     SELECT 'OpSettings' AS DatasetName;
     SELECT 
         es.DeskCountHint, es.MaxTeamSize, es.PlannedDurationMin, es.ShadowAwardFlg, es.CurrentFlg, es.StateVersion,
+        CAST(CASE WHEN @IsQM = 1 OR @IsOrg = 1 THEN 1 ELSE 0 END AS BIT) AS _IsPrivileged,
         (SELECT TopicID FROM [OP].[tblEventSettingTopic] WHERE EventID = @EventID FOR JSON PATH) AS TopicIdsJson,
         CAST('[]' AS NVARCHAR(MAX)) AS ExtraGameIdsJson
     FROM [OP].[tblEventSettings] es 
@@ -99,8 +100,9 @@ BEGIN
     WHERE r.EventID = @EventID AND r.ActiveFlg = 1;
 
     -- Dataset: OpEventQuestions
-    -- Teljes módban (scope nélkül / nem 'live') vagy QM/Organizer esetén az összes kérdést visszaadjuk.
-    -- Könnyű módban (@Scope = 'live') játékos/kivetítő esetén kihagyjuk.
+    -- QM/Organizer minden kérdést és megoldást megkap.
+    -- Nem-QM/nem-Organizer (@IsQM = 0 ÉS @IsOrg = 0): soha nem kap pending kérdést és soha nem kap CorrectJson-t (a @Scope elhagyása sem kerüli meg).
+    -- Könnyű módban (@Scope = 'live') játékos/kivetítő esetén kihagyjuk a teljes listát.
     IF @IsQM = 1 OR @IsOrg = 1 OR LOWER(ISNULL(@Scope, N'')) != N'live'
     BEGIN
         SELECT 'OpEventQuestions' AS DatasetName;
@@ -125,10 +127,14 @@ BEGIN
             q.AudioKey,
             qt.Code AS TypeCode,
             COALESCE(topR.Name, topQ.Name, rt.Name, N'') AS TopicName,
-            (SELECT id, ListType, Value, SortIndex FROM [OP].[tblQuestionOption] WHERE QuestionID = q.id ORDER BY SortIndex FOR JSON PATH) AS OptionsJson,
+            CASE
+                WHEN (@IsQM = 0 AND @IsOrg = 0 AND qt.Code IN ('freetext', 'no_options')) THEN NULL
+                ELSE (SELECT id, ListType, Value, SortIndex FROM [OP].[tblQuestionOption] WHERE QuestionID = q.id ORDER BY SortIndex ASC, id ASC FOR JSON PATH)
+            END AS OptionsJson,
             CASE 
-                WHEN (@IsQM = 0 AND @IsOrg = 0 AND qt.Code = 'no_options') THEN NULL
-                ELSE (SELECT OptionID, MatchOptionID, SortIndex, TextValue FROM [OP].[tblQuestionCorrectAnswer] WHERE QuestionID = q.id FOR JSON PATH)
+                WHEN (@IsQM = 1 OR @IsOrg = 1)
+                THEN (SELECT OptionID, MatchOptionID, SortIndex, TextValue FROM [OP].[tblQuestionCorrectAnswer] WHERE QuestionID = q.id FOR JSON PATH)
+                ELSE NULL
             END AS CorrectJson
         FROM [OP].[tblEventQuestion] eq
         JOIN [OP].[tblQuestion] q ON eq.QuestionID = q.id
@@ -143,7 +149,9 @@ BEGIN
             WHERE ActiveFlg = 1
             GROUP BY EventQuestionID
         ) ans ON ans.EventQuestionID = eq.id
-        WHERE r.EventID = @EventID AND eq.ActiveFlg = 1;
+        WHERE r.EventID = @EventID
+          AND eq.ActiveFlg = 1
+          AND (@IsQM = 1 OR @IsOrg = 1 OR eq.StatusCode != 'pending');
     END
 
     -- Dataset: OpLive (1 sor)
@@ -159,6 +167,7 @@ BEGIN
         eq.id AS ActiveEventQuestionID,
         eq.id AS FocusedEventQuestionID,
         eq.id AS EventQuestionID,
+        eq.QuestionID AS QuestionID,
         eq.SortIndex AS ActiveQuestionSortIndex,
         eq.SortIndex AS SortIndex,
         eq.StatusCode AS QuestionStatus,
@@ -202,6 +211,9 @@ BEGIN
              ISNULL((SELECT '[' + STRING_AGG('"' + STRING_ESCAPE(ISNULL(cat.Value, N''), 'json') + '"', ',') WITHIN GROUP (ORDER BY cat.MinSort ASC) + ']' FROM (SELECT qo.Value, MIN(qo.SortIndex) AS MinSort FROM [OP].[tblQuestionOption] qo WHERE qo.QuestionID = q.id AND qo.ListType = 'right' AND qo.Value IS NOT NULL AND LTRIM(RTRIM(qo.Value)) != '' GROUP BY qo.Value) cat), '[]')
              ELSE '[]'
         END AS CategoriesJson,
+        CASE WHEN eq.id IS NULL OR qt.Code IN ('freetext', 'no_options') THEN NULL
+             ELSE (SELECT id, ListType, Value, SortIndex FROM [OP].[tblQuestionOption] WHERE QuestionID = q.id ORDER BY SortIndex ASC, id ASC FOR JSON PATH)
+        END AS _LiveOptionsJson,
         eq.MosaicTipEventUserID,
         eq.MosaicTipTeamID,
         ISNULL((SELECT TOP 1 uTip.Nickname FROM [EJ].[tblEventUser] euTip JOIN [EJ].[tblUser] uTip ON euTip.UserID = uTip.id WHERE euTip.id = eq.MosaicTipEventUserID), N'') AS MosaicTipName,
@@ -218,14 +230,23 @@ BEGIN
         NULL AS ExtraRunID,
         NULL AS ExtraGameId,
         NULL AS ActiveExtraQuestionID,
-        NULL AS ExtraQuestionStatus
+        NULL AS ExtraQuestionStatus,
+        il.InterludeEventQuestionID,
+        CAST(CASE WHEN myIlAns.AnswerID IS NOT NULL THEN 1 ELSE 0 END AS BIT) AS MyAnswerSubmitted,
+        CAST(CASE
+            WHEN myIlAns.AnswerID IS NOT NULL
+            THEN CASE WHEN ISNULL(myIlAns.CorrectFlg, 0) = 1 AND (myIlAns.Ratio IS NULL OR myIlAns.Ratio >= 1.0000) THEN 1 ELSE 0 END
+            ELSE NULL
+        END AS BIT) AS MyAnswerCorrect,
+        CAST(CASE WHEN myIlAns.AnswerID IS NOT NULL THEN myIlAns.Ratio ELSE NULL END AS DECIMAL(5,4)) AS MyAnswerRatio
     FROM [OP].[tblEventSettings] es
     LEFT JOIN [OP].[tblRound] rActive ON rActive.EventID = @EventID AND rActive.ActiveFlg = 1 AND rActive.RoundStatusID = (SELECT id FROM [OP].[tblRoundStatus] WHERE Code = 'active')
     LEFT JOIN [OP].[tblEventQuestion] eq ON eq.id = ISNULL(rActive.FocusedEventQuestionID, (
         SELECT TOP 1 id FROM [OP].[tblEventQuestion] 
         WHERE RoundID = rActive.id AND ActiveFlg = 1 
+          AND (@IsQM = 1 OR @IsOrg = 1 OR StatusCode != 'pending')
         ORDER BY CASE WHEN StatusCode = 'active' THEN 0 WHEN StatusCode = 'pending' THEN 1 ELSE 2 END, SortIndex ASC
-    ))
+    )) AND (@IsQM = 1 OR @IsOrg = 1 OR eq.StatusCode != 'pending')
     LEFT JOIN [OP].[tblQuestion] q ON eq.QuestionID = q.id
     LEFT JOIN [OP].[tblQuestionType] qt ON q.QuestionTypeID = qt.id
     LEFT JOIN [OP].[tblRoundType] rt ON rActive.RoundTypeID = rt.id
@@ -240,6 +261,36 @@ BEGIN
         WHERE rActive.id IS NOT NULL AND eqNext.RoundID = rActive.id AND eqNext.ActiveFlg = 1 AND eqNext.StatusCode = 'pending'
         ORDER BY eqNext.SortIndex ASC, eqNext.id ASC
     ) nxt
+    OUTER APPLY (
+        SELECT
+            CASE
+                WHEN LOWER(LTRIM(RTRIM(ISNULL(es.Screen, N'')))) = N'interlude'
+                 AND ISJSON(es.ScreenJson) = 1
+                THEN COALESCE(
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(es.ScreenJson, '$.EventQuestionID'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(es.ScreenJson, '$.EventQuestionId'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(es.ScreenJson, '$.Payload.EventQuestionID'))), N'') AS INT)
+                )
+                ELSE NULL
+            END AS InterludeEventQuestionID
+    ) il
+    OUTER APPLY (
+        SELECT TOP 1
+            a.id AS AnswerID,
+            a.CorrectFlg,
+            a.Ratio
+        FROM [OP].[tblAnswer] a
+        JOIN [OP].[tblEventQuestion] eqIl
+          ON eqIl.id = a.EventQuestionID
+         AND eqIl.EventID = @EventID
+         AND eqIl.ActiveFlg = 1
+        WHERE il.InterludeEventQuestionID IS NOT NULL
+          AND @MyEventUserID IS NOT NULL
+          AND a.EventQuestionID = il.InterludeEventQuestionID
+          AND a.EventUserID = @MyEventUserID
+          AND a.ActiveFlg = 1
+        ORDER BY a.id DESC
+    ) myIlAns
     WHERE es.EventID = @EventID;
 
     -- Dataset: DisplayCast (1 sor)
