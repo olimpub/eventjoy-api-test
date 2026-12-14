@@ -16,22 +16,26 @@ BEGIN
 END
 GO
 
+DECLARE @e NVARCHAR(1) = NCHAR(233);
+DECLARE @a NVARCHAR(1) = NCHAR(225);
+DECLARE @i NVARCHAR(1) = NCHAR(237);
+
 INSERT INTO [AP].[CatalogGenres] ([Code], [LabelHu], [SortOrder])
 SELECT v.[Code], v.[LabelHu], v.[SortOrder]
-FROM (VALUES
-    (N'Pop',         N'Pop',            10),
-    (N'Rock',        N'Rock',           20),
-    (N'Dance',       N'Dance',          30),
-    (N'HipHop',      N'Hip-Hop',        40),
-    (N'RnB',         N'R&B',            50),
-    (N'Metal',       N'Metál',          60),
-    (N'Alternative', N'Alternatív',     70),
-    (N'Electronic',  N'Elektronikus',   80),
-    (N'Latin',       N'Latin',          90),
-    (N'Folk',        N'Folk / Népzene', 100),
-    (N'Jazz',        N'Jazz',           110),
-    (N'Other',       N'Egyéb',          120)
-) AS v([Code], [LabelHu], [SortOrder])
+FROM (
+    SELECT N'Pop' AS [Code], N'Pop' AS [LabelHu], 10 AS [SortOrder]
+    UNION ALL SELECT N'Rock',        N'Rock', 20
+    UNION ALL SELECT N'Dance',       N'Dance', 30
+    UNION ALL SELECT N'HipHop',      N'Hip-Hop', 40
+    UNION ALL SELECT N'RnB',         N'R&B', 50
+    UNION ALL SELECT N'Metal',       N'Met' + @a + N'l', 60
+    UNION ALL SELECT N'Alternative', N'Alternat' + @i + N'v', 70
+    UNION ALL SELECT N'Electronic',  N'Elektronikus', 80
+    UNION ALL SELECT N'Latin',       N'Latin', 90
+    UNION ALL SELECT N'Folk',        N'Folk / N' + @e + N'pzene', 100
+    UNION ALL SELECT N'Jazz',        N'Jazz', 110
+    UNION ALL SELECT N'Other',       N'Egy' + @e + N'b', 120
+) AS v
 WHERE NOT EXISTS (
     SELECT 1 FROM [AP].[CatalogGenres] g WHERE g.[Code] = v.[Code]
 );

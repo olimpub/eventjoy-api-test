@@ -16,17 +16,19 @@ BEGIN
 END
 GO
 
+DECLARE @e NVARCHAR(1) = NCHAR(233);
+
 INSERT INTO [AP].[CatalogEras] ([Code], [LabelHu], [SortOrder])
 SELECT v.[Code], v.[LabelHu], v.[SortOrder]
-FROM (VALUES
-    (N'Retro',          N'Retro',        10),
-    (N'Seventies',      N'70-es évek',   20),
-    (N'Eighties',       N'80-as évek',   30),
-    (N'Nineties',       N'90-es évek',   40),
-    (N'TwoThousands',   N'2000-es évek', 50),
-    (N'TwentyTens',     N'2010-es évek', 60),
-    (N'TwentyTwenties', N'2020-as évek', 70)
-) AS v([Code], [LabelHu], [SortOrder])
+FROM (
+    SELECT N'Retro' AS [Code], N'Retro' AS [LabelHu], 10 AS [SortOrder]
+    UNION ALL SELECT N'Seventies',      N'70-es ' + @e + N'vek', 20
+    UNION ALL SELECT N'Eighties',       N'80-as ' + @e + N'vek', 30
+    UNION ALL SELECT N'Nineties',       N'90-es ' + @e + N'vek', 40
+    UNION ALL SELECT N'TwoThousands',   N'2000-es ' + @e + N'vek', 50
+    UNION ALL SELECT N'TwentyTens',     N'2010-es ' + @e + N'vek', 60
+    UNION ALL SELECT N'TwentyTwenties', N'2020-as ' + @e + N'vek', 70
+) AS v
 WHERE NOT EXISTS (
     SELECT 1 FROM [AP].[CatalogEras] e WHERE e.[Code] = v.[Code]
 );
