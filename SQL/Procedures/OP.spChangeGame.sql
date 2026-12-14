@@ -711,17 +711,803 @@ BEGIN
         END
         ELSE IF @Action = N'Op.ShowInterlude'
         BEGIN
-            IF LOWER(LTRIM(RTRIM(ISNULL(JSON_VALUE(@Json, '$.Payload.Kind'), N'')))) = N'extra'
-               OR NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.ExtraQuestionID'))), N'') IS NOT NULL
-               OR NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.ExtraQuestionId'))), N'') IS NOT NULL
+            DECLARE @ILE_ReqKind NVARCHAR(32) = LOWER(LTRIM(RTRIM(ISNULL(JSON_VALUE(@Json, '$.Payload.Kind'), N''))));
+            DECLARE @ILE_HasExtraIdParam BIT = CASE
+                WHEN NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.ExtraQuestionID'))), N'') IS NOT NULL
+                  OR NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.ExtraQuestionId'))), N'') IS NOT NULL
+                  OR NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.ExtraQuestionID'))), N'') IS NOT NULL
+                  OR NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.ExtraQuestionId'))), N'') IS NOT NULL
+                THEN 1 ELSE 0
+            END;
+            DECLARE @ILE_IsExtraReq BIT = CASE WHEN @ILE_ReqKind = N'extra' OR @ILE_HasExtraIdParam = 1 THEN 1 ELSE 0 END;
+
+            IF @ILE_IsExtraReq = 0
             BEGIN
-                COMMIT TRANSACTION;
-                SELECT 1 AS ReturnValue, N'Interlude kihagyva (extra játék kérdés).' AS ReturnDescription;
-                SELECT TargetGroup, EventName, CustomPayload AS PayloadJson FROM @SignalRTargets;
-                SELECT ConnectionId FROM @DisconnectConns;
-                RETURN;
+                DECLARE @ILE_PeekEQID INT = COALESCE(
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.EventQuestionID'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.EventQuestionId'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.QuestionID'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.QuestionId'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.EventQuestionID'))), N'') AS INT)
+                );
+
+                IF @ILE_PeekEQID IS NOT NULL AND EXISTS (
+                    SELECT 1
+                    FROM [OP].[tblEventQuestion] eqP
+                    JOIN [OP].[tblRound] rP ON eqP.RoundID = rP.id
+                    JOIN [OP].[tblRoundType] rtP ON rP.RoundTypeID = rtP.id
+                    WHERE eqP.id = @ILE_PeekEQID
+                      AND eqP.EventID = @EventID
+                      AND eqP.ActiveFlg = 1
+                      AND LOWER(LTRIM(RTRIM(ISNULL(rtP.Code, N'')))) != N'main_quiz'
+                )
+                BEGIN
+                    SET @ILE_IsExtraReq = 1;
+                END
             END
 
+            IF @ILE_IsExtraReq = 1
+            BEGIN
+                DECLARE @ILE_EventQuestionID INT = COALESCE(
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.ExtraQuestionID'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.ExtraQuestionId'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.EventQuestionID'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.EventQuestionId'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.QuestionID'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.QuestionId'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.ExtraQuestionID'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.ExtraQuestionId'))), N'') AS INT),
+                    TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.EventQuestionID'))), N'') AS INT)
+                );
+
+                IF @ILE_EventQuestionID IS NULL
+                BEGIN
+                    SELECT TOP 1 @ILE_EventQuestionID = eq.id
+                    FROM [OP].[tblEventQuestion] eq
+                    JOIN [OP].[tblRound] r ON eq.RoundID = r.id
+                    JOIN [OP].[tblRoundType] rt ON r.RoundTypeID = rt.id
+                    WHERE eq.EventID = @EventID
+                      AND eq.ActiveFlg = 1
+                      AND eq.StatusCode = 'stopped'
+                      AND LOWER(LTRIM(RTRIM(ISNULL(rt.Code, N'')))) != N'main_quiz'
+                    ORDER BY eq.StoppedAtUtc DESC, eq.id DESC;
+                END
+
+                IF @ILE_EventQuestionID IS NULL
+                BEGIN
+                    THROW 50041, N'Hiányzó vagy nem található ExtraQuestionID az interlude képernyőhöz.', 1;
+                END
+
+                DECLARE @ILE_QuestionID INT = NULL,
+                        @ILE_RoundID INT = NULL,
+                        @ILE_SortIndex INT = NULL,
+                        @ILE_RoundQuestionCount INT = 0,
+                        @ILE_TopicName NVARCHAR(200) = NULL,
+                        @ILE_TypeCode NVARCHAR(32) = NULL,
+                        @ILE_TypeLabel NVARCHAR(100) = NULL,
+                        @ILE_RoundTypeCode NVARCHAR(50) = NULL,
+                        @ILE_SyncFlg BIT = 0,
+                        @ILE_Now_SubmittedTotal INT = 0,
+                        @ILE_Now_CorrectTotal INT = 0,
+                        @ILE_Now_ReactHeart INT = 0,
+                        @ILE_Now_ReactLaugh INT = 0,
+                        @ILE_Now_ReactFire INT = 0,
+                        @ILE_Now_ReactSad INT = 0,
+                        @ILE_Now_ReactPoop INT = 0,
+                        @ILE_Now_FastestElapsedSec DECIMAL(8,3) = NULL,
+                        @ILE_Now_FastestNickname NVARCHAR(200) = NULL,
+                        @ILE_Now_FastestTeamName NVARCHAR(200) = NULL,
+                        @ILE_Q_SubmittedTotal INT = 0,
+                        @ILE_Q_CorrectTotal INT = 0,
+                        @ILE_Q_ReactHeart INT = 0,
+                        @ILE_Q_ReactLaugh INT = 0,
+                        @ILE_Q_ReactFire INT = 0,
+                        @ILE_Q_ReactSad INT = 0,
+                        @ILE_Q_ReactPoop INT = 0,
+                        @ILE_Q_FastestElapsedSec DECIMAL(8,3) = NULL,
+                        @ILE_Q_FastestNickname NVARCHAR(200) = NULL,
+                        @ILE_Q_FastestTeamName NVARCHAR(200) = NULL;
+
+                SELECT
+                    @ILE_QuestionID            = eq.QuestionID,
+                    @ILE_RoundID               = eq.RoundID,
+                    @ILE_SortIndex             = eq.SortIndex,
+                    @ILE_TopicName             = COALESCE(
+                        NULLIF(LTRIM(RTRIM(rt.Name)), N''),
+                        NULLIF(LTRIM(RTRIM(topR.Name)), N''),
+                        NULLIF(LTRIM(RTRIM(topQ.Name)), N''),
+                        N''
+                    ),
+                    @ILE_TypeCode              = LOWER(LTRIM(RTRIM(qt.Code))),
+                    @ILE_TypeLabel             = qt.Name,
+                    @ILE_RoundTypeCode         = LOWER(LTRIM(RTRIM(rt.Code))),
+                    @ILE_SyncFlg               = ISNULL(eq.SyncFlg, 0),
+                    @ILE_Now_SubmittedTotal    = ISNULL(eq.SubmittedTotal, 0),
+                    @ILE_Now_CorrectTotal      = ISNULL(eq.CorrectTotal, 0),
+                    @ILE_Now_ReactHeart        = ISNULL(eq.ReactHeart, 0),
+                    @ILE_Now_ReactLaugh        = ISNULL(eq.ReactLaugh, 0),
+                    @ILE_Now_ReactFire         = ISNULL(eq.ReactFire, 0),
+                    @ILE_Now_ReactSad          = ISNULL(eq.ReactSad, 0),
+                    @ILE_Now_ReactPoop         = ISNULL(eq.ReactPoop, 0),
+                    @ILE_Now_FastestElapsedSec = eq.FastestElapsedSec,
+                    @ILE_Now_FastestNickname   = eq.FastestNickname,
+                    @ILE_Now_FastestTeamName   = eq.FastestTeamName,
+                    @ILE_Q_SubmittedTotal      = ISNULL(q.SubmittedTotal, 0),
+                    @ILE_Q_CorrectTotal        = ISNULL(q.CorrectTotal, 0),
+                    @ILE_Q_ReactHeart          = ISNULL(q.ReactHeart, 0),
+                    @ILE_Q_ReactLaugh          = ISNULL(q.ReactLaugh, 0),
+                    @ILE_Q_ReactFire           = ISNULL(q.ReactFire, 0),
+                    @ILE_Q_ReactSad            = ISNULL(q.ReactSad, 0),
+                    @ILE_Q_ReactPoop           = ISNULL(q.ReactPoop, 0),
+                    @ILE_Q_FastestElapsedSec   = q.FastestElapsedSec,
+                    @ILE_Q_FastestNickname     = q.FastestNickname,
+                    @ILE_Q_FastestTeamName     = q.FastestTeamName
+                FROM [OP].[tblEventQuestion] eq
+                JOIN [OP].[tblQuestion] q ON eq.QuestionID = q.id
+                JOIN [OP].[tblQuestionType] qt ON q.QuestionTypeID = qt.id
+                JOIN [OP].[tblRound] r ON eq.RoundID = r.id
+                JOIN [OP].[tblRoundType] rt ON r.RoundTypeID = rt.id
+                LEFT JOIN [OP].[tblTopic] topR ON r.TopicID = topR.id
+                LEFT JOIN [OP].[tblTopic] topQ ON q.TopicID = topQ.id
+                WHERE eq.id = @ILE_EventQuestionID
+                  AND eq.EventID = @EventID
+                  AND eq.ActiveFlg = 1
+                  AND LOWER(LTRIM(RTRIM(ISNULL(rt.Code, N'')))) != N'main_quiz';
+
+                IF @ILE_RoundID IS NULL
+                BEGIN
+                    THROW 50041, N'A megadott extra játék kérdés nem található ennél az eseménynél.', 1;
+                END
+
+                -- Opció nélküli (no_options) extra kérdésnél az interlude kimarad
+                IF @ILE_TypeCode = N'no_options'
+                BEGIN
+                    COMMIT TRANSACTION;
+                    SELECT 1 AS ReturnValue, N'Interlude kihagyva (opció nélküli kérdés).' AS ReturnDescription;
+                    SELECT TargetGroup, EventName, CustomPayload AS PayloadJson FROM @SignalRTargets;
+                    SELECT ConnectionId FROM @DisconnectConns;
+                    RETURN;
+                END
+
+                SET @ILE_RoundQuestionCount = ISNULL((
+                    SELECT COUNT(*)
+                    FROM [OP].[tblEventQuestion]
+                    WHERE RoundID = @ILE_RoundID AND EventID = @EventID AND ActiveFlg = 1
+                ), 0);
+
+                DECLARE @ILE_AnsweredCount INT = 0,
+                        @ILE_CorrectCount INT = 0,
+                        @ILE_RosterCount INT = 0,
+                        @ILE_FastestEventUserID BIGINT = NULL,
+                        @ILE_FastestNickname NVARCHAR(200) = NULL,
+                        @ILE_FastestTeamName NVARCHAR(200) = NULL,
+                        @ILE_FastestElapsedMs INT = NULL,
+                        @ILE_GlobalAnsweredTotal INT = 0,
+                        @ILE_GlobalCorrectTotal INT = 0,
+                        @ILE_GlobalCorrectPct DECIMAL(5,2) = 0.00,
+                        @ILE_NextEventQuestionID INT = NULL,
+                        @ILE_NextTypeCode NVARCHAR(32) = NULL,
+                        @ILE_NextTypeLabel NVARCHAR(100) = NULL,
+                        @ILE_ReactionSummaryJson NVARCHAR(MAX) = NULL,
+                        @ILE_ComputedAtUtc DATETIMEOFFSET = NULL,
+                        @ILE_HasRecap BIT = 0;
+
+                IF OBJECT_ID('[OP].[tblEventQuestionRecap]', 'U') IS NOT NULL
+                BEGIN
+                    SELECT
+                        @ILE_AnsweredCount       = rec.AnsweredCount,
+                        @ILE_CorrectCount        = rec.CorrectCount,
+                        @ILE_RosterCount         = rec.RosterCount,
+                        @ILE_FastestEventUserID  = rec.FastestEventUserID,
+                        @ILE_FastestNickname     = rec.FastestNickname,
+                        @ILE_FastestTeamName     = rec.FastestTeamName,
+                        @ILE_FastestElapsedMs    = rec.FastestElapsedMs,
+                        @ILE_GlobalAnsweredTotal = rec.GlobalAnsweredTotal,
+                        @ILE_GlobalCorrectTotal  = rec.GlobalCorrectTotal,
+                        @ILE_GlobalCorrectPct    = rec.GlobalCorrectPct,
+                        @ILE_NextEventQuestionID = rec.NextEventQuestionID,
+                        @ILE_NextTypeCode        = rec.NextTypeCode,
+                        @ILE_NextTypeLabel       = rec.NextTypeLabel,
+                        @ILE_ReactionSummaryJson = rec.ReactionSummaryJson,
+                        @ILE_ComputedAtUtc       = rec.ComputedAtUtc,
+                        @ILE_HasRecap            = 1
+                    FROM [OP].[tblEventQuestionRecap] rec
+                    WHERE rec.EventQuestionID = @ILE_EventQuestionID
+                      AND rec.EventID = @EventID;
+                END
+
+                IF @ILE_HasRecap = 0
+                BEGIN
+                    SET @ILE_RosterCount = ISNULL((
+                        SELECT COUNT(DISTINCT tm.EventUserID)
+                        FROM [OP].[tblTeamMember] tm
+                        JOIN [OP].[tblTeam] t ON tm.TeamID = t.id
+                        WHERE t.EventID = @EventID AND t.ActiveFlg = 1 AND tm.ActiveFlg = 1
+                    ), 0);
+
+                    ;WITH ExtraStoppedAnswerableQuestions AS (
+                        SELECT eqG.id AS EventQuestionID
+                        FROM [OP].[tblEventQuestion] eqG
+                        JOIN [OP].[tblQuestion] qG ON eqG.QuestionID = qG.id
+                        JOIN [OP].[tblQuestionType] qtG ON qG.QuestionTypeID = qtG.id
+                        WHERE eqG.EventID = @EventID
+                          AND eqG.ActiveFlg = 1
+                          AND eqG.StatusCode = 'stopped'
+                          AND qtG.Code != 'no_options'
+                    ),
+                    ExtraLatestEventAnswers AS (
+                        SELECT
+                            aG.EventQuestionID,
+                            aG.EventUserID,
+                            ISNULL(aG.CorrectFlg, 0) AS CorrectFlg,
+                            ISNULL(aG.Ratio, 0.0) AS Ratio,
+                            ROW_NUMBER() OVER (PARTITION BY aG.EventQuestionID, aG.EventUserID ORDER BY aG.id DESC) AS rn
+                        FROM [OP].[tblAnswer] aG
+                        JOIN ExtraStoppedAnswerableQuestions saq ON saq.EventQuestionID = aG.EventQuestionID
+                        WHERE aG.ActiveFlg = 1
+                    )
+                    SELECT
+                        @ILE_GlobalAnsweredTotal = COUNT(*),
+                        @ILE_GlobalCorrectTotal  = ISNULL(SUM(CASE WHEN CorrectFlg = 1 AND Ratio >= 1.0 THEN 1 ELSE 0 END), 0)
+                    FROM ExtraLatestEventAnswers
+                    WHERE rn = 1;
+
+                    SET @ILE_GlobalCorrectPct = CASE
+                        WHEN @ILE_GlobalAnsweredTotal > 0
+                        THEN CAST(ROUND(CAST(@ILE_GlobalCorrectTotal AS DECIMAL(12,4)) * 100.0 / CAST(@ILE_GlobalAnsweredTotal AS DECIMAL(12,4)), 2) AS DECIMAL(5,2))
+                        ELSE CAST(0.00 AS DECIMAL(5,2))
+                    END;
+
+                    SELECT TOP 1
+                        @ILE_NextEventQuestionID = eqN.id,
+                        @ILE_NextTypeCode        = qtN.Code,
+                        @ILE_NextTypeLabel       = qtN.Name
+                    FROM [OP].[tblEventQuestion] eqN
+                    JOIN [OP].[tblQuestion] qN ON eqN.QuestionID = qN.id
+                    JOIN [OP].[tblQuestionType] qtN ON qN.QuestionTypeID = qtN.id
+                    WHERE eqN.EventID = @EventID
+                      AND eqN.RoundID = @ILE_RoundID
+                      AND eqN.ActiveFlg = 1
+                      AND eqN.id != @ILE_EventQuestionID
+                      AND eqN.StatusCode IN ('pending', 'active')
+                    ORDER BY
+                        CASE WHEN eqN.SortIndex > ISNULL(@ILE_SortIndex, 0) THEN 0 ELSE 1 END,
+                        eqN.SortIndex ASC,
+                        eqN.id ASC;
+                END
+
+                -- If OP.tblEventQuestion NOW stats are 0 / missing fastest, compute from latest active answers (like Op.StopQuestion)
+                IF @ILE_Now_SubmittedTotal = 0 OR (@ILE_Now_CorrectTotal > 0 AND @ILE_Now_FastestElapsedSec IS NULL)
+                BEGIN
+                    SELECT a.EventUserID, tm.TeamID, a.id AS AnswerID, a.ReceivedAtUtc,
+                           CASE WHEN ISNULL(a.Ratio, 0.0) < 0.0 THEN 0.0 WHEN ISNULL(a.Ratio, 0.0) > 1.0 THEN 1.0 ELSE ISNULL(a.Ratio, 0.0) END AS Ratio,
+                           ISNULL(a.ElapsedMs, 0) AS ElapsedMs,
+                           ISNULL(a.CorrectFlg, 0) AS CorrectFlg
+                    INTO #ILE_LatestAnswers
+                    FROM (SELECT EventUserID, MAX(id) AS id FROM [OP].[tblAnswer] WHERE EventQuestionID = @ILE_EventQuestionID AND ActiveFlg = 1 GROUP BY EventUserID) latest
+                    JOIN [OP].[tblAnswer] a ON latest.id = a.id
+                    LEFT JOIN [OP].[tblTeamMember] tm ON a.EventUserID = tm.EventUserID AND tm.ActiveFlg = 1;
+
+                    DECLARE @ILE_LA_SubmittedTotal INT = ISNULL((SELECT COUNT(DISTINCT EventUserID) FROM #ILE_LatestAnswers), 0);
+                    DECLARE @ILE_LA_CorrectTotal INT = ISNULL((SELECT COUNT(DISTINCT EventUserID) FROM #ILE_LatestAnswers WHERE CorrectFlg = 1 AND Ratio >= 1.0), 0);
+                    DECLARE @ILE_LA_FastestEventUserID BIGINT = NULL,
+                            @ILE_LA_FastestNickname NVARCHAR(200) = NULL,
+                            @ILE_LA_FastestTeamName NVARCHAR(200) = NULL,
+                            @ILE_LA_FastestElapsedSec DECIMAL(8,3) = NULL;
+
+                    SELECT TOP 1
+                        @ILE_LA_FastestEventUserID = la.EventUserID,
+                        @ILE_LA_FastestNickname = COALESCE(
+                            NULLIF(LTRIM(RTRIM(u.Nickname)), N''),
+                            NULLIF(LTRIM(RTRIM(CONCAT(ISNULL(u.FirstName, N''), N' ', ISNULL(u.LastName, N'')))), N'')
+                        ),
+                        @ILE_LA_FastestTeamName = k.Name,
+                        @ILE_LA_FastestElapsedSec = CAST(la.ElapsedMs AS DECIMAL(8,3)) / 1000.0
+                    FROM #ILE_LatestAnswers la
+                    LEFT JOIN [EJ].[tblEventUser] eu ON eu.id = la.EventUserID
+                    LEFT JOIN [EJ].[tblUser] u ON u.id = eu.UserID
+                    LEFT JOIN [OP].[tblTeam] t ON t.id = la.TeamID AND t.EventID = @EventID AND t.ActiveFlg = 1
+                    LEFT JOIN [OP].[tblKabala] k ON k.id = t.KabalaID
+                    WHERE la.CorrectFlg = 1 AND la.Ratio >= 1.0 AND la.ElapsedMs >= 0
+                    ORDER BY la.ElapsedMs ASC, la.ReceivedAtUtc ASC, la.AnswerID ASC;
+
+                    DROP TABLE #ILE_LatestAnswers;
+
+                    IF @ILE_Now_SubmittedTotal = 0 AND @ILE_LA_SubmittedTotal > 0
+                    BEGIN
+                        SET @ILE_Now_SubmittedTotal = @ILE_LA_SubmittedTotal;
+                        SET @ILE_Now_CorrectTotal = @ILE_LA_CorrectTotal;
+                    END
+
+                    IF @ILE_Now_FastestElapsedSec IS NULL AND @ILE_LA_FastestElapsedSec IS NOT NULL
+                    BEGIN
+                        SET @ILE_Now_FastestElapsedSec = @ILE_LA_FastestElapsedSec;
+                        SET @ILE_Now_FastestNickname = @ILE_LA_FastestNickname;
+                        SET @ILE_Now_FastestTeamName = @ILE_LA_FastestTeamName;
+                        IF @ILE_FastestEventUserID IS NULL SET @ILE_FastestEventUserID = @ILE_LA_FastestEventUserID;
+                    END
+                END
+
+                -- Fallback to tblEventQuestionRecap if EQ and answers yielded 0
+                IF @ILE_Now_SubmittedTotal = 0 AND @ILE_AnsweredCount > 0
+                BEGIN
+                    SET @ILE_Now_SubmittedTotal = @ILE_AnsweredCount;
+                    SET @ILE_Now_CorrectTotal = @ILE_CorrectCount;
+                END
+                IF @ILE_Now_FastestElapsedSec IS NULL AND @ILE_FastestElapsedMs IS NOT NULL AND @ILE_FastestElapsedMs >= 0
+                BEGIN
+                    SET @ILE_Now_FastestElapsedSec = CAST(@ILE_FastestElapsedMs AS DECIMAL(8,3)) / 1000.0;
+                    SET @ILE_Now_FastestNickname = @ILE_FastestNickname;
+                    SET @ILE_Now_FastestTeamName = @ILE_FastestTeamName;
+                END
+
+                -- Fallback for NOW reactions from tblQuestionReactionLog (or tblQuestionReaction) if EQ counters are 0
+                IF (@ILE_Now_ReactHeart + @ILE_Now_ReactLaugh + @ILE_Now_ReactFire + @ILE_Now_ReactSad + @ILE_Now_ReactPoop) = 0
+                BEGIN
+                    DECLARE @ILE_Log_HasReact BIT = 0,
+                            @ILE_Log_ReactHeart INT = 0,
+                            @ILE_Log_ReactLaugh INT = 0,
+                            @ILE_Log_ReactFire INT = 0,
+                            @ILE_Log_ReactSad INT = 0,
+                            @ILE_Log_ReactPoop INT = 0;
+
+                    IF OBJECT_ID('[OP].[tblQuestionReactionLog]', 'U') IS NOT NULL
+                    BEGIN
+                        SELECT
+                            @ILE_Log_HasReact   = CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END,
+                            @ILE_Log_ReactHeart = ISNULL(SUM(CASE WHEN ReactionKey = N'heart' THEN 1 ELSE 0 END), 0),
+                            @ILE_Log_ReactLaugh = ISNULL(SUM(CASE WHEN ReactionKey = N'laugh' THEN 1 ELSE 0 END), 0),
+                            @ILE_Log_ReactFire  = ISNULL(SUM(CASE WHEN ReactionKey = N'fire'  THEN 1 ELSE 0 END), 0),
+                            @ILE_Log_ReactSad   = ISNULL(SUM(CASE WHEN ReactionKey = N'sad'   THEN 1 ELSE 0 END), 0),
+                            @ILE_Log_ReactPoop  = ISNULL(SUM(CASE WHEN ReactionKey = N'poop'  THEN 1 ELSE 0 END), 0)
+                        FROM [OP].[tblQuestionReactionLog]
+                        WHERE EventQuestionID = @ILE_EventQuestionID;
+                    END
+
+                    IF @ILE_Log_HasReact = 1
+                    BEGIN
+                        SET @ILE_Now_ReactHeart = @ILE_Log_ReactHeart;
+                        SET @ILE_Now_ReactLaugh = @ILE_Log_ReactLaugh;
+                        SET @ILE_Now_ReactFire  = @ILE_Log_ReactFire;
+                        SET @ILE_Now_ReactSad   = @ILE_Log_ReactSad;
+                        SET @ILE_Now_ReactPoop  = @ILE_Log_ReactPoop;
+                    END
+                    ELSE IF OBJECT_ID('[OP].[tblQuestionReaction]', 'U') IS NOT NULL
+                    BEGIN
+                        SELECT
+                            @ILE_Now_ReactHeart = ISNULL(SUM(CASE WHEN LOWER(LTRIM(RTRIM(Glyph))) = N'heart'
+                                OR LTRIM(RTRIM(Glyph)) COLLATE Latin1_General_100_BIN2 IN (NCHAR(0x2764) + NCHAR(0xFE0F), NCHAR(0x2764), NCHAR(0x2665) + NCHAR(0xFE0F), NCHAR(0x2665))
+                                THEN 1 ELSE 0 END), 0),
+                            @ILE_Now_ReactLaugh = ISNULL(SUM(CASE WHEN LOWER(LTRIM(RTRIM(Glyph))) = N'laugh'
+                                OR LTRIM(RTRIM(Glyph)) COLLATE Latin1_General_100_BIN2 IN (NCHAR(0xD83D) + NCHAR(0xDE02), NCHAR(0xD83E) + NCHAR(0xDD23))
+                                THEN 1 ELSE 0 END), 0),
+                            @ILE_Now_ReactFire  = ISNULL(SUM(CASE WHEN LOWER(LTRIM(RTRIM(Glyph))) = N'fire'
+                                OR LTRIM(RTRIM(Glyph)) COLLATE Latin1_General_100_BIN2 = (NCHAR(0xD83D) + NCHAR(0xDD25))
+                                THEN 1 ELSE 0 END), 0),
+                            @ILE_Now_ReactSad   = ISNULL(SUM(CASE WHEN LOWER(LTRIM(RTRIM(Glyph))) = N'sad'
+                                OR LTRIM(RTRIM(Glyph)) COLLATE Latin1_General_100_BIN2 IN (NCHAR(0xD83D) + NCHAR(0xDE22), NCHAR(0xD83D) + NCHAR(0xDE2D))
+                                THEN 1 ELSE 0 END), 0),
+                            @ILE_Now_ReactPoop  = ISNULL(SUM(CASE WHEN LOWER(LTRIM(RTRIM(Glyph))) = N'poop'
+                                OR LTRIM(RTRIM(Glyph)) COLLATE Latin1_General_100_BIN2 = (NCHAR(0xD83D) + NCHAR(0xDCA9))
+                                THEN 1 ELSE 0 END), 0)
+                        FROM [OP].[tblQuestionReaction]
+                        WHERE EventQuestionID = @ILE_EventQuestionID
+                          AND ActiveFlg = 1;
+                    END
+                END
+
+                -- Sync flat legacy NOW vars with resolved NOW stats
+                SET @ILE_AnsweredCount = @ILE_Now_SubmittedTotal;
+                SET @ILE_CorrectCount = @ILE_Now_CorrectTotal;
+                SET @ILE_FastestNickname = @ILE_Now_FastestNickname;
+                SET @ILE_FastestTeamName = @ILE_Now_FastestTeamName;
+                SET @ILE_FastestElapsedMs = CASE
+                    WHEN @ILE_Now_FastestElapsedSec IS NOT NULL
+                    THEN CAST(ROUND(@ILE_Now_FastestElapsedSec * 1000.0, 0) AS INT)
+                    ELSE NULL
+                END;
+
+                DECLARE @ILE_CorrectPct DECIMAL(5,2) = CASE
+                    WHEN @ILE_Now_SubmittedTotal > 0
+                    THEN CAST(ROUND(CAST(@ILE_Now_CorrectTotal AS DECIMAL(12,4)) * 100.0 / CAST(@ILE_Now_SubmittedTotal AS DECIMAL(12,4)), 2) AS DECIMAL(5,2))
+                    ELSE CAST(0.00 AS DECIMAL(5,2))
+                END;
+
+                -- FastestRecordBroken: true when Now.FastestElapsedSec is non-null and strictly beats tblQuestion.FastestElapsedSec (or tblQuestion has no record)
+                DECLARE @ILE_FastestRecordBroken BIT = CASE
+                    WHEN @ILE_Now_FastestElapsedSec IS NOT NULL
+                     AND (@ILE_Q_FastestElapsedSec IS NULL OR @ILE_Now_FastestElapsedSec < @ILE_Q_FastestElapsedSec)
+                    THEN CAST(1 AS BIT)
+                    ELSE CAST(0 AS BIT)
+                END;
+
+                -- Effective ALL-TIME stats (includes unsynced current EQ when SyncFlg = 0; avoids double-count when SyncFlg = 1)
+                DECLARE @ILE_AT_SubmittedTotal INT = @ILE_Q_SubmittedTotal + CASE WHEN @ILE_SyncFlg = 0 THEN @ILE_Now_SubmittedTotal ELSE 0 END;
+                DECLARE @ILE_AT_CorrectTotal INT   = @ILE_Q_CorrectTotal   + CASE WHEN @ILE_SyncFlg = 0 THEN @ILE_Now_CorrectTotal   ELSE 0 END;
+                DECLARE @ILE_AT_ReactHeart INT     = @ILE_Q_ReactHeart     + CASE WHEN @ILE_SyncFlg = 0 THEN @ILE_Now_ReactHeart     ELSE 0 END;
+                DECLARE @ILE_AT_ReactLaugh INT     = @ILE_Q_ReactLaugh     + CASE WHEN @ILE_SyncFlg = 0 THEN @ILE_Now_ReactLaugh     ELSE 0 END;
+                DECLARE @ILE_AT_ReactFire INT      = @ILE_Q_ReactFire      + CASE WHEN @ILE_SyncFlg = 0 THEN @ILE_Now_ReactFire      ELSE 0 END;
+                DECLARE @ILE_AT_ReactSad INT       = @ILE_Q_ReactSad       + CASE WHEN @ILE_SyncFlg = 0 THEN @ILE_Now_ReactSad       ELSE 0 END;
+                DECLARE @ILE_AT_ReactPoop INT      = @ILE_Q_ReactPoop      + CASE WHEN @ILE_SyncFlg = 0 THEN @ILE_Now_ReactPoop      ELSE 0 END;
+
+                DECLARE @ILE_AT_FastestElapsedSec DECIMAL(8,3) = @ILE_Q_FastestElapsedSec;
+                DECLARE @ILE_AT_FastestNickname NVARCHAR(200)  = @ILE_Q_FastestNickname;
+                DECLARE @ILE_AT_FastestTeamName NVARCHAR(200)  = @ILE_Q_FastestTeamName;
+
+                IF @ILE_SyncFlg = 0
+                   AND @ILE_Now_FastestElapsedSec IS NOT NULL
+                   AND (@ILE_Q_FastestElapsedSec IS NULL OR @ILE_Now_FastestElapsedSec < @ILE_Q_FastestElapsedSec)
+                BEGIN
+                    SET @ILE_AT_FastestElapsedSec = @ILE_Now_FastestElapsedSec;
+                    SET @ILE_AT_FastestNickname   = @ILE_Now_FastestNickname;
+                    SET @ILE_AT_FastestTeamName   = @ILE_Now_FastestTeamName;
+                END
+
+                DECLARE @ILE_AT_FastestElapsedMs INT = CASE
+                    WHEN @ILE_AT_FastestElapsedSec IS NOT NULL
+                    THEN CAST(ROUND(@ILE_AT_FastestElapsedSec * 1000.0, 0) AS INT)
+                    ELSE NULL
+                END;
+
+                DECLARE @ILE_AT_CorrectPct DECIMAL(5,2) = CASE
+                    WHEN @ILE_AT_SubmittedTotal > 0
+                    THEN CAST(ROUND(CAST(@ILE_AT_CorrectTotal AS DECIMAL(12,4)) * 100.0 / CAST(@ILE_AT_SubmittedTotal AS DECIMAL(12,4)), 2) AS DECIMAL(5,2))
+                    ELSE CAST(0.00 AS DECIMAL(5,2))
+                END;
+
+                -- Build NOW Reactions[] array from all 5 canonical emoji counters
+                DECLARE @ILE_NowReactionsSummaryJson NVARCHAR(MAX) = ISNULL((
+                    SELECT rItem.Glyph AS Glyph, rItem.[Count] AS [Count]
+                    FROM (VALUES
+                        (1, NCHAR(0x2764) + NCHAR(0xFE0F), @ILE_Now_ReactHeart),
+                        (2, NCHAR(0xD83D) + NCHAR(0xDE02), @ILE_Now_ReactLaugh),
+                        (3, NCHAR(0xD83D) + NCHAR(0xDD25), @ILE_Now_ReactFire),
+                        (4, NCHAR(0xD83D) + NCHAR(0xDE22), @ILE_Now_ReactSad),
+                        (5, NCHAR(0xD83D) + NCHAR(0xDCA9), @ILE_Now_ReactPoop)
+                    ) AS rItem(SortOrd, Glyph, [Count])
+                    WHERE rItem.[Count] > 0
+                    ORDER BY rItem.[Count] DESC, rItem.SortOrd ASC
+                    FOR JSON PATH
+                ), N'[]');
+
+                SET @ILE_ReactionSummaryJson = @ILE_NowReactionsSummaryJson;
+                IF @ILE_HasRecap = 1 AND OBJECT_ID('[OP].[tblEventQuestionRecap]', 'U') IS NOT NULL
+                BEGIN
+                    UPDATE [OP].[tblEventQuestionRecap]
+                    SET ReactionSummaryJson = @ILE_ReactionSummaryJson
+                    WHERE EventQuestionID = @ILE_EventQuestionID
+                      AND EventID = @EventID;
+                END
+
+                DECLARE @ILE_TopReactionJson NVARCHAR(MAX) = (
+                    SELECT TOP 1
+                        JSON_VALUE(value, '$.Glyph') AS Glyph,
+                        TRY_CAST(JSON_VALUE(value, '$.Count') AS INT) AS [Count]
+                    FROM OPENJSON(@ILE_ReactionSummaryJson)
+                    ORDER BY TRY_CAST([key] AS INT) ASC
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+                );
+
+                DECLARE @ILE_NextNo INT = NULL;
+                IF @ILE_NextEventQuestionID IS NOT NULL
+                BEGIN
+                    SELECT @ILE_NextNo = eqN.SortIndex
+                    FROM [OP].[tblEventQuestion] eqN
+                    WHERE eqN.id = @ILE_NextEventQuestionID
+                      AND eqN.EventID = @EventID;
+                END
+
+                DECLARE @ILE_NextJson NVARCHAR(MAX) = NULL;
+                IF @ILE_NextEventQuestionID IS NOT NULL OR @ILE_NextTypeCode IS NOT NULL OR @ILE_NextTypeLabel IS NOT NULL
+                BEGIN
+                    SET @ILE_NextJson = (
+                        SELECT
+                            @ILE_NextEventQuestionID AS EventQuestionID,
+                            @ILE_NextEventQuestionID AS ExtraQuestionID,
+                            @ILE_NextNo AS No,
+                            @ILE_RoundQuestionCount AS Total,
+                            @ILE_NextTypeCode AS TypeCode,
+                            @ILE_NextTypeLabel AS TypeLabel
+                        FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES
+                    );
+                END
+
+                DECLARE @ILE_FastestJson NVARCHAR(MAX) = NULL;
+                IF @ILE_Now_FastestElapsedSec IS NOT NULL
+                BEGIN
+                    SET @ILE_FastestJson = (
+                        SELECT
+                            @ILE_FastestEventUserID AS EventUserID,
+                            @ILE_FastestNickname AS Nickname,
+                            @ILE_FastestTeamName AS TeamName,
+                            @ILE_FastestElapsedMs AS ElapsedMs,
+                            @ILE_Now_FastestElapsedSec AS ElapsedSec
+                        FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES
+                    );
+                END
+
+                DECLARE @ILE_Now_FastestObjJson NVARCHAR(MAX) = NULL;
+                IF @ILE_Now_FastestElapsedSec IS NOT NULL
+                BEGIN
+                    SET @ILE_Now_FastestObjJson = (
+                        SELECT
+                            @ILE_Now_FastestElapsedSec AS ElapsedSec,
+                            @ILE_FastestElapsedMs AS ElapsedMs,
+                            @ILE_Now_FastestNickname AS Nickname,
+                            @ILE_Now_FastestTeamName AS TeamName
+                        FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES
+                    );
+                END
+
+                DECLARE @ILE_AT_FastestObjJson NVARCHAR(MAX) = NULL;
+                IF @ILE_AT_FastestElapsedSec IS NOT NULL
+                BEGIN
+                    SET @ILE_AT_FastestObjJson = (
+                        SELECT
+                            @ILE_AT_FastestElapsedSec AS ElapsedSec,
+                            @ILE_AT_FastestElapsedMs AS ElapsedMs,
+                            @ILE_AT_FastestNickname AS Nickname,
+                            @ILE_AT_FastestTeamName AS TeamName
+                        FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES
+                    );
+                END
+
+                DECLARE @ILE_Now_ReactionsObjJson NVARCHAR(MAX) = (
+                    SELECT
+                        @ILE_Now_ReactHeart AS Heart,
+                        @ILE_Now_ReactLaugh AS Laugh,
+                        @ILE_Now_ReactFire  AS Fire,
+                        @ILE_Now_ReactSad   AS Sad,
+                        @ILE_Now_ReactPoop  AS Poop
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+                );
+
+                DECLARE @ILE_AT_ReactionsObjJson NVARCHAR(MAX) = (
+                    SELECT
+                        @ILE_AT_ReactHeart AS Heart,
+                        @ILE_AT_ReactLaugh AS Laugh,
+                        @ILE_AT_ReactFire  AS Fire,
+                        @ILE_AT_ReactSad   AS Sad,
+                        @ILE_AT_ReactPoop  AS Poop
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+                );
+
+                DECLARE @ILE_NowJson NVARCHAR(MAX) = (
+                    SELECT
+                        @ILE_Now_SubmittedTotal AS SubmittedTotal,
+                        @ILE_Now_CorrectTotal AS CorrectTotal,
+                        @ILE_CorrectPct AS CorrectPct,
+                        @ILE_Now_FastestElapsedSec AS FastestElapsedSec,
+                        @ILE_Now_FastestNickname AS FastestNickname,
+                        @ILE_Now_FastestTeamName AS FastestTeamName,
+                        JSON_QUERY(@ILE_Now_FastestObjJson) AS Fastest,
+                        JSON_QUERY(@ILE_Now_ReactionsObjJson) AS Reactions,
+                        @ILE_Now_ReactHeart AS ReactHeart,
+                        @ILE_Now_ReactLaugh AS ReactLaugh,
+                        @ILE_Now_ReactFire AS ReactFire,
+                        @ILE_Now_ReactSad AS ReactSad,
+                        @ILE_Now_ReactPoop AS ReactPoop
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES
+                );
+
+                DECLARE @ILE_AllTimeJson NVARCHAR(MAX) = (
+                    SELECT
+                        @ILE_AT_SubmittedTotal AS SubmittedTotal,
+                        @ILE_AT_CorrectTotal AS CorrectTotal,
+                        @ILE_AT_CorrectPct AS CorrectPct,
+                        @ILE_AT_FastestElapsedSec AS FastestElapsedSec,
+                        @ILE_AT_FastestNickname AS FastestNickname,
+                        @ILE_AT_FastestTeamName AS FastestTeamName,
+                        JSON_QUERY(@ILE_AT_FastestObjJson) AS Fastest,
+                        JSON_QUERY(@ILE_AT_ReactionsObjJson) AS Reactions,
+                        @ILE_AT_ReactHeart AS ReactHeart,
+                        @ILE_AT_ReactLaugh AS ReactLaugh,
+                        @ILE_AT_ReactFire AS ReactFire,
+                        @ILE_AT_ReactSad AS ReactSad,
+                        @ILE_AT_ReactPoop AS ReactPoop
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES
+                );
+
+                DECLARE @ILE_GlobalJson NVARCHAR(MAX) = (
+                    SELECT
+                        @ILE_GlobalAnsweredTotal AS AnsweredTotal,
+                        @ILE_GlobalCorrectTotal AS CorrectTotal,
+                        @ILE_GlobalCorrectPct AS CorrectPct
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+                );
+
+                -- Human-readable correct answer text for TV interlude summary (per question type)
+                DECLARE @ILE_CorrectAnswerText NVARCHAR(MAX) = NULL;
+                IF @ILE_TypeCode IN (N'single', N'multi')
+                BEGIN
+                    SELECT @ILE_CorrectAnswerText = STRING_AGG(CAST(x.Val AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY x.SortOrd ASC, x.OptId ASC)
+                    FROM (
+                        SELECT
+                            COALESCE(qo.id, ca.id) AS OptId,
+                            ISNULL(qo.SortIndex, ISNULL(ca.SortIndex, 999)) AS SortOrd,
+                            COALESCE(NULLIF(LTRIM(RTRIM(qo.Value)), N''), NULLIF(LTRIM(RTRIM(ca.TextValue)), N'')) AS Val,
+                            ROW_NUMBER() OVER (PARTITION BY COALESCE(qo.id, -ca.id) ORDER BY ca.id ASC) AS Rn
+                        FROM [OP].[tblQuestionCorrectAnswer] ca
+                        LEFT JOIN [OP].[tblQuestionOption] qo
+                          ON qo.id = ca.OptionID AND qo.QuestionID = @ILE_QuestionID
+                        WHERE ca.QuestionID = @ILE_QuestionID
+                    ) x
+                    WHERE x.Rn = 1 AND x.Val IS NOT NULL;
+                END
+                ELSE IF @ILE_TypeCode = N'order'
+                BEGIN
+                    SELECT @ILE_CorrectAnswerText = STRING_AGG(CAST(x.Val AS NVARCHAR(MAX)), N' ' + NCHAR(0x2192) + N' ') WITHIN GROUP (ORDER BY x.SortOrd ASC, x.OptId ASC)
+                    FROM (
+                        SELECT
+                            COALESCE(qo.id, ca.id) AS OptId,
+                            COALESCE(ca.SortIndex, qo.SortIndex, 999) AS SortOrd,
+                            COALESCE(NULLIF(LTRIM(RTRIM(qo.Value)), N''), NULLIF(LTRIM(RTRIM(ca.TextValue)), N'')) AS Val,
+                            ROW_NUMBER() OVER (PARTITION BY COALESCE(qo.id, -ca.id) ORDER BY COALESCE(ca.SortIndex, qo.SortIndex, 999) ASC, ca.id ASC) AS Rn
+                        FROM [OP].[tblQuestionCorrectAnswer] ca
+                        LEFT JOIN [OP].[tblQuestionOption] qo
+                          ON qo.id = ca.OptionID AND qo.QuestionID = @ILE_QuestionID
+                        WHERE ca.QuestionID = @ILE_QuestionID
+                    ) x
+                    WHERE x.Rn = 1 AND x.Val IS NOT NULL;
+                END
+                ELSE IF @ILE_TypeCode = N'match'
+                BEGIN
+                    SELECT @ILE_CorrectAnswerText = STRING_AGG(CAST(x.PairText AS NVARCHAR(MAX)), N'; ') WITHIN GROUP (ORDER BY x.SortOrd ASC, x.OptId ASC)
+                    FROM (
+                        SELECT
+                            qoL.id AS OptId,
+                            ISNULL(qoL.SortIndex, 999) AS SortOrd,
+                            LTRIM(RTRIM(qoL.Value)) + N' ' + NCHAR(0x2192) + N' ' + LTRIM(RTRIM(qoR.Value)) AS PairText,
+                            ROW_NUMBER() OVER (PARTITION BY qoL.id ORDER BY ca.id ASC) AS Rn
+                        FROM [OP].[tblQuestionCorrectAnswer] ca
+                        JOIN [OP].[tblQuestionOption] qoL
+                          ON qoL.id = ca.OptionID AND qoL.QuestionID = @ILE_QuestionID
+                        JOIN [OP].[tblQuestionOption] qoR
+                          ON qoR.id = ca.MatchOptionID AND qoR.QuestionID = @ILE_QuestionID
+                        WHERE ca.QuestionID = @ILE_QuestionID
+                          AND NULLIF(LTRIM(RTRIM(qoL.Value)), N'') IS NOT NULL
+                          AND NULLIF(LTRIM(RTRIM(qoR.Value)), N'') IS NOT NULL
+                    ) x
+                    WHERE x.Rn = 1;
+                END
+                ELSE IF @ILE_TypeCode = N'category'
+                BEGIN
+                    SELECT @ILE_CorrectAnswerText = STRING_AGG(CAST(catGrp.CatName + N': ' + catGrp.ItemsList AS NVARCHAR(MAX)), N'; ') WITHIN GROUP (ORDER BY catGrp.MinSort ASC, catGrp.CatName ASC)
+                    FROM (
+                        SELECT
+                            dedup.CatName,
+                            MIN(dedup.SortOrd) AS MinSort,
+                            STRING_AGG(CAST(dedup.ItemName AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY dedup.SortOrd ASC, dedup.OptId ASC) AS ItemsList
+                        FROM (
+                            SELECT
+                                qoL.id AS OptId,
+                                ISNULL(qoL.SortIndex, 999) AS SortOrd,
+                                LTRIM(RTRIM(qoL.Value)) AS ItemName,
+                                CAST(LTRIM(RTRIM(qoR.Value)) AS NVARCHAR(400)) AS CatName,
+                                ROW_NUMBER() OVER (PARTITION BY qoL.id ORDER BY ca.id ASC) AS Rn
+                            FROM [OP].[tblQuestionCorrectAnswer] ca
+                            JOIN [OP].[tblQuestionOption] qoL
+                              ON qoL.id = ca.OptionID AND qoL.QuestionID = @ILE_QuestionID
+                            JOIN [OP].[tblQuestionOption] qoR
+                              ON qoR.id = ca.MatchOptionID AND qoR.QuestionID = @ILE_QuestionID
+                            WHERE ca.QuestionID = @ILE_QuestionID
+                              AND NULLIF(LTRIM(RTRIM(qoL.Value)), N'') IS NOT NULL
+                              AND NULLIF(LTRIM(RTRIM(qoR.Value)), N'') IS NOT NULL
+                        ) dedup
+                        WHERE dedup.Rn = 1
+                        GROUP BY dedup.CatName
+                    ) catGrp;
+                END
+                ELSE IF @ILE_TypeCode = N'freetext'
+                BEGIN
+                    SELECT @ILE_CorrectAnswerText = STRING_AGG(CAST(ft.PrimaryText AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY ft.MinId ASC)
+                    FROM (
+                        SELECT
+                            MIN(src.CaId) AS MinId,
+                            CAST(src.PrimaryText AS NVARCHAR(500)) AS PrimaryText
+                        FROM (
+                            SELECT
+                                ca.id AS CaId,
+                                CASE
+                                    WHEN CHARINDEX(N'|', rawVal.V) > 0
+                                    THEN COALESCE(NULLIF(LTRIM(RTRIM(LEFT(rawVal.V, CHARINDEX(N'|', rawVal.V) - 1))), N''), rawVal.V)
+                                    ELSE rawVal.V
+                                END AS PrimaryText
+                            FROM [OP].[tblQuestionCorrectAnswer] ca
+                            LEFT JOIN [OP].[tblQuestionOption] qo
+                              ON qo.id = ca.OptionID AND qo.QuestionID = @ILE_QuestionID
+                            CROSS APPLY (
+                                SELECT COALESCE(NULLIF(LTRIM(RTRIM(ca.TextValue)), N''), NULLIF(LTRIM(RTRIM(qo.Value)), N'')) AS V
+                            ) rawVal
+                            WHERE ca.QuestionID = @ILE_QuestionID
+                              AND rawVal.V IS NOT NULL
+                        ) src
+                        WHERE NULLIF(LTRIM(RTRIM(src.PrimaryText)), N'') IS NOT NULL
+                        GROUP BY CAST(src.PrimaryText AS NVARCHAR(500))
+                    ) ft;
+                END
+                ELSE
+                BEGIN
+                    SELECT @ILE_CorrectAnswerText = STRING_AGG(CAST(x.Val AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY x.SortOrd ASC, x.CaId ASC)
+                    FROM (
+                        SELECT
+                            ca.id AS CaId,
+                            ISNULL(qo.SortIndex, ISNULL(ca.SortIndex, 999)) AS SortOrd,
+                            COALESCE(NULLIF(LTRIM(RTRIM(qo.Value)), N''), NULLIF(LTRIM(RTRIM(ca.TextValue)), N'')) AS Val
+                        FROM [OP].[tblQuestionCorrectAnswer] ca
+                        LEFT JOIN [OP].[tblQuestionOption] qo
+                          ON qo.id = ca.OptionID AND qo.QuestionID = @ILE_QuestionID
+                        WHERE ca.QuestionID = @ILE_QuestionID
+                    ) x
+                    WHERE x.Val IS NOT NULL;
+                END
+
+                SET @ILE_CorrectAnswerText = NULLIF(LTRIM(RTRIM(@ILE_CorrectAnswerText)), N'');
+                DECLARE @ILE_ShowCorrect BIT = CASE WHEN @ILE_CorrectAnswerText IS NOT NULL THEN 1 ELSE 0 END;
+
+                DECLARE @ExtraInterludeJson NVARCHAR(MAX) = (
+                    SELECT
+                        N'interlude' AS Screen,
+                        N'interlude' AS Face,
+                        N'extra' AS Kind,
+                        @ILE_EventQuestionID AS ExtraQuestionID,
+                        @ILE_EventQuestionID AS EventQuestionID,
+                        @ILE_QuestionID AS QuestionID,
+                        @ILE_RoundID AS RoundID,
+                        @ILE_SortIndex AS SortIndex,
+                        @ILE_SortIndex AS QuestionNo,
+                        @ILE_RoundQuestionCount AS RoundQuestionCount,
+                        @ILE_TopicName AS TopicName,
+                        @ILE_TypeCode AS TypeCode,
+                        @ILE_TypeLabel AS TypeLabel,
+                        @ILE_CorrectAnswerText AS CorrectAnswerText,
+                        @ILE_ShowCorrect AS ShowCorrect,
+                        @ILE_AnsweredCount AS AnsweredCount,
+                        @ILE_CorrectCount AS CorrectCount,
+                        @ILE_CorrectPct AS CorrectPct,
+                        @ILE_RosterCount AS RosterCount,
+                        @ILE_FastestEventUserID AS FastestEventUserID,
+                        @ILE_FastestNickname AS FastestNickname,
+                        @ILE_FastestTeamName AS FastestTeamName,
+                        @ILE_FastestElapsedMs AS FastestElapsedMs,
+                        @ILE_Now_FastestElapsedSec AS FastestElapsedSec,
+                        @ILE_FastestRecordBroken AS FastestRecordBroken,
+                        JSON_QUERY(@ILE_FastestJson) AS Fastest,
+                        JSON_QUERY(@ILE_NowJson) AS Now,
+                        JSON_QUERY(@ILE_AllTimeJson) AS AllTime,
+                        @ILE_GlobalAnsweredTotal AS GlobalAnsweredTotal,
+                        @ILE_GlobalCorrectTotal AS GlobalCorrectTotal,
+                        @ILE_GlobalCorrectPct AS GlobalCorrectPct,
+                        JSON_QUERY(@ILE_GlobalJson) AS [Global],
+                        @ILE_NextEventQuestionID AS NextEventQuestionID,
+                        @ILE_NextTypeCode AS NextTypeCode,
+                        @ILE_NextTypeLabel AS NextTypeLabel,
+                        JSON_QUERY(@ILE_NextJson) AS Next,
+                        JSON_QUERY(@ILE_ReactionSummaryJson) AS Reactions,
+                        JSON_QUERY(@ILE_TopReactionJson) AS TopReaction,
+                        ISNULL(@ILE_ComputedAtUtc, @Now) AS ComputedAtUtc,
+                        @NextStateVersion AS StateVersion
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES
+                );
+
+                UPDATE [OP].[tblEventSettings]
+                SET Screen = 'interlude', ScreenJson = @ExtraInterludeJson, UpdatedAtUtc = @Now
+                WHERE EventID = @EventID;
+
+                IF EXISTS (SELECT 1 FROM [OP].[DisplayCast] WHERE EventID = @EventID)
+                    UPDATE [OP].[DisplayCast] SET Face = 'interlude', PayloadJson = @ExtraInterludeJson, StateVersion = @NextStateVersion, UpdatedAtUtc = @Now WHERE EventID = @EventID;
+                ELSE
+                    INSERT INTO [OP].[DisplayCast] (EventID, Face, PayloadJson, StateVersion, UpdatedAtUtc) VALUES (@EventID, 'interlude', @ExtraInterludeJson, @NextStateVersion, @Now);
+
+                DECLARE @ILE_OutPingObj NVARCHAR(MAX) = @ExtraInterludeJson;
+                SET @ILE_OutPingObj = JSON_MODIFY(@ILE_OutPingObj, '$.Action', @Action);
+                SET @ILE_OutPingObj = JSON_MODIFY(@ILE_OutPingObj, '$.EventID', @EventID);
+                SET @ILE_OutPingObj = JSON_MODIFY(@ILE_OutPingObj, '$.Payload', JSON_QUERY(@ExtraInterludeJson));
+
+                SET @OutPing = @ILE_OutPingObj;
+            END
+            ELSE
+            BEGIN
             DECLARE @IL_EventQuestionID INT = COALESCE(
                 TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.EventQuestionID'))), N'') AS INT),
                 TRY_CAST(NULLIF(LTRIM(RTRIM(JSON_VALUE(@Json, '$.Payload.EventQuestionId'))), N'') AS INT),
@@ -1314,6 +2100,7 @@ BEGIN
             SET @IL_OutPingObj = JSON_MODIFY(@IL_OutPingObj, '$.Payload', JSON_QUERY(@InterludeJson));
 
             SET @OutPing = @IL_OutPingObj;
+            END
         END
         ELSE IF @Action = N'Op.StartRound'
         BEGIN

@@ -180,8 +180,11 @@ namespace EventJoy.Api
 
             var canonical = new JsonObject();
 
-            JsonNode? eqIdNode = GetFirstNonNull(src, "EventQuestionID", "EventQuestionId", "eventQuestionId");
+            JsonNode? eqIdNode = GetFirstNonNull(src, "EventQuestionID", "EventQuestionId", "eventQuestionId", "ExtraQuestionID", "ExtraQuestionId", "extraQuestionId");
             if (eqIdNode != null) canonical["EventQuestionID"] = eqIdNode.DeepClone();
+
+            JsonNode? extraQIdNode = GetFirstNonNull(src, "ExtraQuestionID", "ExtraQuestionId", "extraQuestionId");
+            if (extraQIdNode != null) canonical["ExtraQuestionID"] = extraQIdNode.DeepClone();
 
             JsonNode? noNode = GetFirstNonNull(src, "No", "no");
             if (noNode != null) canonical["No"] = noNode.DeepClone();
@@ -220,6 +223,9 @@ namespace EventJoy.Api
 
         private static void CanonicalizeInterludeStats(JsonObject obj)
         {
+            PromoteAndStripAliases(obj, "Kind", new[] { "kind" });
+            PromoteAndStripAliases(obj, "ExtraQuestionID", new[] { "ExtraQuestionId", "extraQuestionId" });
+            PromoteAndStripAliases(obj, "FastestRecordBroken", new[] { "fastestRecordBroken" });
             PromoteAndStripAliases(obj, "CorrectAnswerText", new[] { "correctAnswerText" });
             PromoteAndStripAliases(obj, "ShowCorrect", new[] { "showCorrect" });
             PromoteAndStripAliases(obj, "FastestElapsedSec", new[] { "fastestElapsedSec" });
